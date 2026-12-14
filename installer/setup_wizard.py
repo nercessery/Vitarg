@@ -57,66 +57,92 @@ def perform_install(
     log_cb(f"Hedef kurulum dizini: {install_dir}")
 
     # 1. Copy application files
+    is_frozen_bundle = (SOURCE_ROOT / "Vitarg").is_file() and (SOURCE_ROOT / "_internal").is_dir()
     install_dir.mkdir(parents=True, exist_ok=True)
-    for rel in ("vitarg", "assets", "scripts", "installer", "run_vitarg.py", "README.md"):
-        src = SOURCE_ROOT / rel
-        dst = install_dir / rel
-        if not src.exists():
-            continue
-        if src.is_dir():
-            if dst.exists():
-                shutil.rmtree(dst)
-            shutil.copytree(src, dst, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-        else:
-            shutil.copy2(src, dst)
-    progress_cb(20)
-    log_cb("Uygulama dosyaları kopyalandı.")
+    if is_frozen_bundle:
+        if SOURCE_ROOT.resolve() != install_dir:
+            for item in SOURCE_ROOT.iterdir():
+                if item.name in ("__pycache__", ".venv", "build", "dist"):
+                    continue
+                dst = install_dir / item.name
+                if item.is_dir():
+                    if dst.exists():
+                        shutil.rmtree(dst)
+                    shutil.copytree(item, dst, symlinks=True, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+                else:
+                    shutil.copy2(item, dst)
+        # Ensure executables have +x permissions
+        for exe_cand in [install_dir / "Vitarg", install_dir / "install.sh", install_dir / "uninstall.sh"]:
+            if exe_cand.is_file():
+                exe_cand.chmod(exe_cand.stat().st_mode | 0o755)
+        tools_dir = install_dir / "tools"
+        if tools_dir.is_dir():
+            for t in tools_dir.iterdir():
+                if t.is_file():
+                    t.chmod(t.stat().st_mode | 0o755)
+        progress_cb(85)
+        log_cb("Bağımsız Linux uygulaması ve araçları kurulum dizinine kopyalandı.")
+        exec_target = f'exec "{install_dir / "Vitarg"}" "$@"\n'
+    else:
+        for rel in ("vitarg", "assets", "scripts", "installer", "run_vitarg.py", "README.md", "install.sh", "uninstall.sh"):
+            src = SOURCE_ROOT / rel
+            dst = install_dir / rel
+            if not src.exists():
+                continue
+            if src.is_dir():
+                if dst.exists():
+                    shutil.rmtree(dst)
+                shutil.copytree(src, dst, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+            else:
+                shutil.copy2(src, dst)
+        progress_cb(20)
+        log_cb("Uygulama dosyaları kopyalandı.")
 
-    # 2. Create Python virtual environment and install Linux packages
-    venv_dir = install_dir / ".venv"
-    venv_py = venv_dir / "bin" / "python3"
-    if not venv_py.exists():
-        log_cb("Python sanal ortamı (.venv) oluşturuluyor...")
-        subprocess.run([sys.executable, "-m", "venv", str(venv_dir)], check=True)
-    progress_cb(35)
+        # 2. Create Python virtual environment and install Linux packages
+        venv_dir = install_dir / ".venv"
+        venv_py = venv_dir / "bin" / "python3"
+        if not venv_py.exists():
+            log_cb("Python sanal ortamı (.venv) oluşturuluyor...")
+            subprocess.run([sys.executable, "-m", "venv", str(venv_dir)], check=True)
+        progress_cb(35)
 
-    log_cb("Linux Python bağımlılıkları kuruluyor (PySide6, Pillow, PyMuPDF, pypdf, python-docx, py7zr)...")
-    subprocess.run(
-        [
-            str(venv_py), "-m", "pip", "install", "--upgrade", "pip", "--quiet",
-        ],
-        check=False,
-    )
-    subprocess.run(
-        [
-            str(venv_py), "-m", "pip", "install", "--quiet",
-            "PySide6", "pillow", "pillow_heif", "py7zr", "python-docx", "pymupdf", "pypdf", "requests",
-        ],
-        check=True,
-    )
-    progress_cb(65)
-    log_cb("Python kütüphaneleri hazır.")
+        log_cb("Linux Python bağımlılıkları kuruluyor (PySide6, Pillow, PyMuPDF, pypdf, python-docx, py7zr)...")
+        subprocess.run(
+            [
+                str(venv_py), "-m", "pip", "install", "--upgrade", "pip", "--quiet",
+            ],
+            check=False,
+        )
+        subprocess.run(
+            [
+                str(venv_py), "-m", "pip", "install", "--quiet",
+                "PySide6", "pillow", "pillow_heif", "py7zr", "python-docx", "pymupdf", "pypdf", "requests",
+            ],
+            check=True,
+        )
+        progress_cb(65)
+        log_cb("Python kütüphaneleri hazır.")
 
-    # 3. Fetch standalone Linux ELF tools (ffmpeg, ffprobe, pandoc)
-    tools_dir = install_dir / "tools"
-    if fetch_linux_tools:
-        log_cb("Linux ELF dönüştürme araçları (ffmpeg, ffprobe, pandoc) indiriliyor...")
-        try:
-            subprocess.run(
-                [str(venv_py), str(install_dir / "scripts" / "fetch_tools.py"), "--dest", str(tools_dir)],
-                check=True,
-            )
-            log_cb("Linux ELF araçları doğrulandı ve kuruldu.")
-        except Exception as e:
-            log_cb(f"Uyarı: Araçlar indirilemedi ({e}). Sistemdeki ffmpeg/pandoc kullanılacak.")
-    progress_cb(85)
+        # 3. Fetch standalone Linux ELF tools (ffmpeg, ffprobe, pandoc)
+        tools_dir = install_dir / "tools"
+        if fetch_linux_tools:
+            log_cb("Linux ELF dönüştürme araçları (ffmpeg, ffprobe, pandoc) indiriliyor...")
+            try:
+                subprocess.run(
+                    [str(venv_py), str(install_dir / "scripts" / "fetch_tools.py"), "--dest", str(tools_dir)],
+                    check=True,
+                )
+                log_cb("Linux ELF araçları doğrulandı ve kuruldu.")
+            except Exception as e:
+                log_cb(f"Uyarı: Araçlar indirilemedi ({e}). Sistemdeki ffmpeg/pandoc kullanılacak.")
+        progress_cb(85)
+        exec_target = f'exec "{venv_py}" "{install_dir / "run_vitarg.py"}" "$@"\n'
 
     # 4. Create ~/.local/bin/vitarg Linux launcher script
     BIN_DIR.mkdir(parents=True, exist_ok=True)
     launcher = BIN_DIR / "vitarg"
     launcher.write_text(
-        "#!/bin/bash\n"
-        f'exec "{venv_py}" "{install_dir / "run_vitarg.py"}" "$@"\n',
+        "#!/bin/bash\n" + exec_target,
         encoding="utf-8",
     )
     launcher.chmod(0o755)
@@ -124,6 +150,10 @@ def perform_install(
 
     # 5. Desktop entry & Application Menu
     icon_path = install_dir / "assets" / "vitarg.png"
+    if not icon_path.is_file():
+        alt_icon = install_dir / "_internal" / "assets" / "vitarg.png"
+        if alt_icon.is_file():
+            icon_path = alt_icon
     mime_types = (
         "image/png;image/jpeg;image/webp;image/bmp;image/tiff;image/svg+xml;image/heic;"
         "audio/mpeg;audio/wav;audio/flac;audio/ogg;audio/aac;audio/mp4;audio/opus;"

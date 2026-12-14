@@ -91,13 +91,16 @@ jobs:
             --add-data "assets:assets" --add-data "tools:tools" \
             --collect-all pillow_heif --collect-all py7zr --collect-all fitz --collect-all pymupdf \
             run_vitarg.py
-          mkdir -p dist/Vitarg/tools
+          mkdir -p dist/Vitarg/tools dist/Vitarg/installer dist/Vitarg/assets
           cp -r tools/* dist/Vitarg/tools/ || true
+          cp install.sh uninstall.sh dist/Vitarg/
+          cp installer/setup_wizard.py dist/Vitarg/installer/
+          cp assets/vitarg.png dist/Vitarg/assets/ || true
           # Strictly purge any Windows binaries from the Linux package
           find dist/Vitarg -name "*.exe" -delete
           find dist/Vitarg -name "*.bat" -delete
           chmod -R +x dist/Vitarg/tools/ || true
-          chmod +x dist/Vitarg/Vitarg
+          chmod +x dist/Vitarg/Vitarg dist/Vitarg/install.sh dist/Vitarg/uninstall.sh
 
       - name: Verify Startup (Offscreen Selftest)
         run: |

@@ -26,10 +26,13 @@ pyinstaller --noconfirm --clean --windowed --name Vitarg \
     --collect-all pillow_heif --collect-all py7zr --collect-all fitz --collect-all pymupdf \
     run_vitarg.py
 
-mkdir -p dist/Vitarg/tools
+mkdir -p dist/Vitarg/tools dist/Vitarg/installer dist/Vitarg/assets
 cp -r tools/* dist/Vitarg/tools/ || true
+cp install.sh uninstall.sh dist/Vitarg/
+cp installer/setup_wizard.py dist/Vitarg/installer/
+cp assets/vitarg.png dist/Vitarg/assets/ || true
 chmod -R +x dist/Vitarg/tools/ || true
-chmod +x dist/Vitarg/Vitarg
+chmod +x dist/Vitarg/Vitarg dist/Vitarg/install.sh dist/Vitarg/uninstall.sh
 
 echo "=== [4/5] Running Offscreen Self-Test ==="
 QT_QPA_PLATFORM=offscreen ./dist/Vitarg/Vitarg --selftest
