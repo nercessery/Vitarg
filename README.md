@@ -83,8 +83,15 @@ Download **`Vitarg-Setup.exe`**:
 - Registers a clean Windows uninstaller in Apps & Features
 
 ### 🐧 Linux
-Download **`Vitarg-linux-x86_64.tar.gz`**:
-- Unpack and run `./Vitarg`
+Download **`Vitarg-linux-x86_64.tar.gz`** (and optionally `Vitarg-linux-x86_64.tar.gz.sha256` to verify):
+```bash
+# Optional: verify SHA-256 checksum in the same folder as the downloaded archive
+sha256sum -c Vitarg-linux-x86_64.tar.gz.sha256
+
+# Unpack and run
+tar -xzf Vitarg-linux-x86_64.tar.gz
+cd Vitarg && ./Vitarg
+```
 - Standalone distribution with all native dependencies and statically-linked ELF conversion tools bundled.
 
 Or run the interactive Linux Setup Wizard from source:

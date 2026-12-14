@@ -38,4 +38,6 @@ echo ""
 
 echo "=== [5/5] Packaging dist/Vitarg-linux-x86_64.tar.gz ==="
 tar -czvf dist/Vitarg-linux-x86_64.tar.gz -C dist Vitarg
+(cd dist && sha256sum Vitarg-linux-x86_64.tar.gz > Vitarg-linux-x86_64.tar.gz.sha256)
 echo "=== Build Completed Successfully: dist/Vitarg-linux-x86_64.tar.gz ==="
+echo "=== SHA-256: $(cat dist/Vitarg-linux-x86_64.tar.gz.sha256) ==="

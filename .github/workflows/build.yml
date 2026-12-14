@@ -113,13 +113,17 @@ jobs:
             exit 1
           fi
           tar -czvf dist/Vitarg-linux-x86_64.tar.gz -C dist Vitarg
+          (cd dist && sha256sum Vitarg-linux-x86_64.tar.gz > Vitarg-linux-x86_64.tar.gz.sha256)
+          cat dist/Vitarg-linux-x86_64.tar.gz.sha256
 
       - name: Upload Linux Artifact
         uses: actions/upload-artifact@v4
         if: always()
         with:
           name: Vitarg-linux-x86_64
-          path: dist/Vitarg-linux-x86_64.tar.gz
+          path: |
+            dist/Vitarg-linux-x86_64.tar.gz
+            dist/Vitarg-linux-x86_64.tar.gz.sha256
           if-no-files-found: warn
 
   release:
@@ -152,6 +156,17 @@ jobs:
               "https://api.github.com/repos/${{ github.repository }}/releases/$REL_ID"
           fi
 
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd dist
+          rm -f SHA256SUMS.txt
+          for f in Vitarg-Setup.exe Vitarg-app.zip Vitarg-linux-x86_64.tar.gz; do
+            if [ -f "$f" ]; then
+              sha256sum "$f" >> SHA256SUMS.txt
+            fi
+          done
+          cat SHA256SUMS.txt || true
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -164,3 +179,5 @@ jobs:
             dist/Vitarg-app.zip
             dist/manifest.json
             dist/Vitarg-linux-x86_64.tar.gz
+            dist/Vitarg-linux-x86_64.tar.gz.sha256
+            dist/SHA256SUMS.txt
