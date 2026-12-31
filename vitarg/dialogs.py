@@ -23,13 +23,20 @@ def pil_image_to_qimage(im) -> QImage:
 
 def checkerboard(size, cell=12):
     from PIL import Image
-    bg = Image.new("RGBA", size, (255, 255, 255, 255))
-    d = Image.new("RGBA", (cell, cell), (205, 205, 205, 255))
-    for y in range(0, size[1], cell):
-        for x in range(0, size[0], cell):
-            if (x // cell + y // cell) % 2:
-                bg.paste(d, (x, y))
-    return bg
+    w, h = max(1, int(size[0])), max(1, int(size[1]))
+    c = max(1, int(cell))
+    gw = (w + c - 1) // c
+    gh = (h + c - 1) // c
+    # Build tiny 1px-per-cell grid and nearest-neighbor upscale (50x faster than Python paste loop)
+    light = bytes((255, 255, 255, 255))
+    dark = bytes((205, 205, 205, 255))
+    row_even = (light + dark) * ((gw + 1) // 2)
+    row_odd = (dark + light) * ((gw + 1) // 2)
+    row_even = row_even[:gw * 4]
+    row_odd = row_odd[:gw * 4]
+    grid_bytes = b"".join(row_odd if y % 2 else row_even for y in range(gh))
+    grid = Image.frombytes("RGBA", (gw, gh), grid_bytes)
+    return grid.resize((gw * c, gh * c), Image.NEAREST).crop((0, 0, w, h))
 
 
 class FormDialog(Panel):
@@ -288,6 +295,10 @@ class FormDialog(Panel):
         if not self.paths:
             return
         import threading, tempfile, subprocess, os, shutil, sys
+        if not hasattr(self, "_preview_lock"):
+            self._preview_lock = threading.Lock()
+        if not self._preview_lock.acquire(blocking=False):
+            return
         src = self.paths[0]
         vals = self.values()
         tool_id = self.tool.id
@@ -313,13 +324,14 @@ class FormDialog(Panel):
                             p = shutil.which(player)
                             if p:
                                 cmd = [p, "-nodisp", "-autoexit", tmp_wav] if player == "ffplay" else [p, tmp_wav]
-                                subprocess.run(cmd, capture_output=True)
+                                subprocess.run(cmd, capture_output=True, env=engine.clean_subprocess_env())
                                 break
             finally:
                 try:
                     os.unlink(tmp_wav)
                 except OSError:
                     pass
+                self._preview_lock.release()
         threading.Thread(target=_bg, daemon=True).start()
 
 
@@ -343,13 +355,14 @@ class CropCanvas(QWidget):
         super().__init__()
         self.img = image
         orig_w, orig_h = orig_size if orig_size else (image.width(), image.height())
+        orig_w, orig_h = max(1, orig_w), max(1, orig_h)
         self.bounds = (0.0, 0.0, float(orig_w), float(orig_h))
         self.sel = self.bounds
         self.ratio = None
         self.drag = None
         s = min(w / orig_w, h / orig_h)
         self.scale = s
-        self.setFixedSize(int(orig_w * s), int(orig_h * s))
+        self.setFixedSize(max(1, int(orig_w * s)), max(1, int(orig_h * s)))
         self.setMouseTracking(True)
 
     def to_w(self, x, y):
@@ -495,22 +508,25 @@ class ActionConfirmDialog(Panel):
         if n_files == 0:
             src_lbl = QLabel("📁 <b>No files selected</b>")
         elif n_files == 1:
-            from .estimator import format_size
-            try:
-                sz = format_size(p0.stat().st_size)
-            except Exception:
-                sz = ""
-            src_lbl = QLabel(f"📄 <b>{p0.name}</b> {f'({sz})' if sz else ''}")
+            if p0.is_dir():
+                src_lbl = QLabel(f"📁 <b>{p0.name}/</b> (Folder)")
+            else:
+                from .estimator import format_size
+                try:
+                    sz = format_size(p0.stat().st_size)
+                except Exception:
+                    sz = ""
+                src_lbl = QLabel(f"📄 <b>{p0.name}</b> {f'({sz})' if sz else ''}")
         else:
             names = ", ".join(p.name for p in self.paths[:3])
             if n_files > 3:
                 names += f"... (+{n_files - 3} more)"
-            src_lbl = QLabel(f"📁 <b>{n_files} files selected:</b> {names}")
+            src_lbl = QLabel(f"📁 <b>{n_files} items selected:</b> {names}")
         src_lbl.setWordWrap(True)
         self.body.addWidget(src_lbl)
 
         # 2. Conversion / Action Preview badge
-        if is_conv and p0:
+        if is_conv and p0 and not p0.is_dir():
             try:
                 from .estimator import estimate_conversion
                 est = estimate_conversion(p0, target_or_tool)
@@ -723,14 +739,11 @@ class ActionConfirmDialog(Panel):
         if not self.paths:
             return
         import threading, tempfile, subprocess, os, shutil, sys
+        if not hasattr(self, "_preview_lock"):
+            self._preview_lock = threading.Lock()
+        if not self._preview_lock.acquire(blocking=False):
+            return
         src = self.paths[0]
-        try:
-            inf = engine.probe(src)
-            if not inf.get("audio"):
-                return
-        except Exception:
-            pass
-
         vol = self.vol_spin.value()
         eq_pr = self.eq_combo.currentText()
         from .tools import build_audio_filter
@@ -740,6 +753,12 @@ class ActionConfirmDialog(Panel):
             fd, tmp_wav = tempfile.mkstemp(suffix=".wav")
             os.close(fd)
             try:
+                try:
+                    inf = engine.probe(src)
+                    if not inf.get("audio"):
+                        return
+                except Exception:
+                    pass
                 cmd = [engine.need_tool("ffmpeg"), "-hide_banner", "-loglevel", "error", "-y", "-ss", "0", "-t", "2", "-i", str(src)]
                 if af:
                     cmd += ["-filter:a", af]
@@ -754,13 +773,14 @@ class ActionConfirmDialog(Panel):
                             p = shutil.which(player)
                             if p:
                                 cmd = [p, "-nodisp", "-autoexit", tmp_wav] if player == "ffplay" else [p, tmp_wav]
-                                subprocess.run(cmd, capture_output=True)
+                                subprocess.run(cmd, capture_output=True, env=engine.clean_subprocess_env())
                                 break
             finally:
                 try:
                     os.unlink(tmp_wav)
                 except OSError:
                     pass
+                self._preview_lock.release()
         threading.Thread(target=_bg, daemon=True).start()
 
     def output_name(self) -> str:
@@ -1008,15 +1028,17 @@ class ClipboardConvertDialog(Panel):
         from pathlib import Path
         name = self.name_edit.text().strip() or "Screenshot"
         fmt = self.fmt_combo.currentText().lower()
+        if name.lower().endswith(f".{fmt}"):
+            name = name[:-(len(fmt) + 1)] or "Screenshot"
         out_dir = Path(self.dir_edit.text().strip() or (Path.home() / "Desktop"))
         out_dir.mkdir(parents=True, exist_ok=True)
         out_path = engine.unique_name(out_dir, f"{name}.{fmt}", overwrite=(self.s.overwrite == "overwrite"))
 
         try:
             from PIL import Image
-            conv = self.qimg.convertToFormat(QImage.Format_ARGB32)
-            buffer = conv.bits().tobytes()
-            pil_im = Image.frombuffer("RGBA", (conv.width(), conv.height()), buffer, "raw", "BGRA", 0, 1)
+            conv = self.qimg.convertToFormat(QImage.Format_RGBA8888)
+            raw_bytes = conv.constBits().tobytes()
+            pil_im = Image.frombytes("RGBA", (conv.width(), conv.height()), raw_bytes, "raw", "RGBA", conv.bytesPerLine(), 1)
 
             if fmt == "png":
                 pil_im.save(out_path, "PNG", optimize=True)

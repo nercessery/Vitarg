@@ -9,6 +9,7 @@ Installs Vitarg natively on Linux:
 """
 from __future__ import annotations
 import os
+import shlex
 import shutil
 import stat
 import subprocess
@@ -19,6 +20,23 @@ from pathlib import Path
 SOURCE_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_INSTALL_DIR = Path.home() / ".local" / "share" / "vitarg"
 BIN_DIR = Path.home() / ".local" / "bin"
+WINDOWS_EXTS = (".exe", ".dll", ".bat", ".cmd", ".msi", ".ps1", ".vbs")
+
+
+def _escape_desktop_exec(path_str: str, extra_args: str = "") -> str:
+    """Escape an executable path per the Freedesktop Desktop Entry specification."""
+    esc = (
+        path_str.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("$", "\\$")
+        .replace("`", "\\`")
+        .replace("%", "%%")
+    )
+    if any(c in esc for c in " \t\n\"'()[]{}*?~<>|;&=$`"):
+        cmd = f'"{esc}"'
+    else:
+        cmd = esc
+    return f"{cmd} {extra_args}" if extra_args else cmd
 
 
 def _get_desktop_dir() -> Path:
@@ -71,30 +89,35 @@ def perform_install(
                     shutil.copytree(item, dst, symlinks=True, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
                 else:
                     shutil.copy2(item, dst)
-        # Ensure executables have +x permissions
+        # Ensure executables have +x permissions and purge any stray Windows binaries
         for exe_cand in [install_dir / "Vitarg", install_dir / "install.sh", install_dir / "uninstall.sh"]:
             if exe_cand.is_file():
                 exe_cand.chmod(exe_cand.stat().st_mode | 0o755)
         tools_dir = install_dir / "tools"
         if tools_dir.is_dir():
             for t in tools_dir.iterdir():
-                if t.is_file():
+                if not t.is_file():
+                    continue
+                if t.suffix.lower() in WINDOWS_EXTS:
+                    t.unlink(missing_ok=True)
+                elif t.name in ("ffmpeg", "ffprobe", "pandoc"):
                     t.chmod(t.stat().st_mode | 0o755)
         progress_cb(85)
         log_cb("Bağımsız Linux uygulaması ve araçları kurulum dizinine kopyalandı.")
-        exec_target = f'exec "{install_dir / "Vitarg"}" "$@"\n'
+        exec_target = f'exec {shlex.quote(str(install_dir / "Vitarg"))} "$@"\n'
     else:
-        for rel in ("vitarg", "assets", "scripts", "installer", "run_vitarg.py", "README.md", "install.sh", "uninstall.sh"):
-            src = SOURCE_ROOT / rel
-            dst = install_dir / rel
-            if not src.exists():
-                continue
-            if src.is_dir():
-                if dst.exists():
-                    shutil.rmtree(dst)
-                shutil.copytree(src, dst, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-            else:
-                shutil.copy2(src, dst)
+        if SOURCE_ROOT.resolve() != install_dir:
+            for rel in ("vitarg", "assets", "scripts", "installer", "run_vitarg.py", "README.md", "install.sh", "uninstall.sh", "vitarg.sh"):
+                src = SOURCE_ROOT / rel
+                dst = install_dir / rel
+                if not src.exists():
+                    continue
+                if src.is_dir():
+                    if dst.exists():
+                        shutil.rmtree(dst)
+                    shutil.copytree(src, dst, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+                else:
+                    shutil.copy2(src, dst)
         progress_cb(20)
         log_cb("Uygulama dosyaları kopyalandı.")
 
@@ -136,7 +159,7 @@ def perform_install(
             except Exception as e:
                 log_cb(f"Uyarı: Araçlar indirilemedi ({e}). Sistemdeki ffmpeg/pandoc kullanılacak.")
         progress_cb(85)
-        exec_target = f'exec "{venv_py}" "{install_dir / "run_vitarg.py"}" "$@"\n'
+        exec_target = f'exec {shlex.quote(str(venv_py))} {shlex.quote(str(install_dir / "run_vitarg.py"))} "$@"\n'
 
     # 4. Create ~/.local/bin/vitarg Linux launcher script
     BIN_DIR.mkdir(parents=True, exist_ok=True)
@@ -144,6 +167,7 @@ def perform_install(
     launcher.write_text(
         "#!/bin/bash\n" + exec_target,
         encoding="utf-8",
+        newline="\n",
     )
     launcher.chmod(0o755)
     log_cb(f"Linux başlatıcısı oluşturuldu: {launcher}")
@@ -154,6 +178,9 @@ def perform_install(
         alt_icon = install_dir / "_internal" / "assets" / "vitarg.png"
         if alt_icon.is_file():
             icon_path = alt_icon
+    launcher_exec_files = _escape_desktop_exec(str(launcher), "%F")
+    launcher_exec_plain = _escape_desktop_exec(str(launcher))
+    launcher_exec_tools = _escape_desktop_exec(str(launcher), "--tools %F")
     mime_types = (
         "image/png;image/jpeg;image/webp;image/bmp;image/tiff;image/svg+xml;image/heic;"
         "audio/mpeg;audio/wav;audio/flac;audio/ogg;audio/aac;audio/mp4;audio/opus;"
@@ -166,35 +193,39 @@ def perform_install(
         "Type=Application\n"
         "Name=Vitarg\n"
         "Comment=Vitarg Linux File Converter & Toolkit\n"
-        f'Exec="{launcher}" %F\n'
+        f"Exec={launcher_exec_files}\n"
         f"Icon={icon_path}\n"
         "Terminal=false\n"
+        "StartupWMClass=Vitarg\n"
         "Categories=Utility;AudioVideo;Graphics;\n"
         f"MimeType={mime_types}\n"
     )
-    apps_dir = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share")) / "applications"
+    data_home = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))
+    config_home = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+    apps_dir = data_home / "applications"
     apps_dir.mkdir(parents=True, exist_ok=True)
     app_desktop = apps_dir / "vitarg.desktop"
-    app_desktop.write_text(desktop_entry, encoding="utf-8")
+    app_desktop.write_text(desktop_entry, encoding="utf-8", newline="\n")
     app_desktop.chmod(0o755)
 
     if create_desktop:
         ddir = _get_desktop_dir()
         if ddir.exists():
             dfile = ddir / "vitarg.desktop"
-            dfile.write_text(desktop_entry, encoding="utf-8")
+            dfile.write_text(desktop_entry, encoding="utf-8", newline="\n")
             dfile.chmod(0o755)
             log_cb(f"Masaüstü kısayolu oluşturuldu: {dfile}")
 
     # 6. Autostart
-    autostart_dir = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")) / "autostart"
+    autostart_dir = config_home / "autostart"
     autostart_file = autostart_dir / "vitarg.desktop"
     if enable_autostart:
         autostart_dir.mkdir(parents=True, exist_ok=True)
         autostart_file.write_text(
-            desktop_entry.replace(f'Exec="{launcher}" %F', f'Exec="{launcher}"')
+            desktop_entry.replace(f"Exec={launcher_exec_files}", f"Exec={launcher_exec_plain}")
             + "X-GNOME-Autostart-enabled=true\n",
             encoding="utf-8",
+            newline="\n",
         )
         autostart_file.chmod(0o755)
         log_cb("Otomatik başlatma (autostart) etkinleştirildi.")
@@ -203,26 +234,28 @@ def perform_install(
 
     # 7. Linux File Manager Context Menu (Nautilus, Nemo, Caja, Dolphin/KDE)
     if create_context_menu:
+        q_launcher = shlex.quote(str(launcher))
         script_content = (
             "#!/bin/bash\n"
             "files=()\n"
             'if [ "$#" -gt 0 ]; then\n'
             '    for f in "$@"; do [ -e "$f" ] && files+=("$f"); done\n'
             "fi\n"
-            'if [ "${#files[@]}" -eq 0 ] && [ -n "$NAUTILUS_SCRIPT_SELECTED_FILE_PATHS" ]; then\n'
-            '    while IFS= read -r f; do [ -n "$f" ] && [ -e "$f" ] && files+=("$f"); done <<< "$NAUTILUS_SCRIPT_SELECTED_FILE_PATHS"\n'
+            'selected_paths="${NAUTILUS_SCRIPT_SELECTED_FILE_PATHS:-${NEMO_SCRIPT_SELECTED_FILE_PATHS:-${CAJA_SCRIPT_SELECTED_FILE_PATHS:-}}}"\n'
+            'if [ "${#files[@]}" -eq 0 ] && [ -n "$selected_paths" ]; then\n'
+            '    while IFS= read -r f; do [ -n "$f" ] && [ -e "$f" ] && files+=("$f"); done <<< "$selected_paths"\n'
             "fi\n"
-            f'exec "{launcher}" "${{files[@]}}"\n'
+            f'exec {q_launcher} "${{files[@]}}"\n'
         )
         for sdir in (
-            Path.home() / ".local" / "share" / "nautilus" / "scripts",
-            Path.home() / ".local" / "share" / "nemo" / "scripts",
-            Path.home() / ".config" / "caja" / "scripts",
+            data_home / "nautilus" / "scripts",
+            data_home / "nemo" / "scripts",
+            config_home / "caja" / "scripts",
         ):
             try:
                 sdir.mkdir(parents=True, exist_ok=True)
                 sp = sdir / "Convert with Vitarg"
-                sp.write_text(script_content, encoding="utf-8")
+                sp.write_text(script_content, encoding="utf-8", newline="\n")
                 sp.chmod(0o755)
             except Exception:
                 pass
@@ -237,20 +270,20 @@ def perform_install(
             "[Desktop Action VitargConvert]\n"
             "Name=Convert with Vitarg\n"
             f"Icon={icon_path}\n"
-            f'Exec="{launcher}" %F\n\n'
+            f"Exec={launcher_exec_files}\n\n"
             "[Desktop Action VitargTools]\n"
             "Name=Vitarg Tools\n"
             f"Icon={icon_path}\n"
-            f'Exec="{launcher}" --tools %F\n'
+            f"Exec={launcher_exec_tools}\n"
         )
         for kdir in (
-            Path.home() / ".local" / "share" / "kio" / "servicemenus",
-            Path.home() / ".local" / "share" / "kservices5" / "ServiceMenus",
+            data_home / "kio" / "servicemenus",
+            data_home / "kservices5" / "ServiceMenus",
         ):
             try:
                 kdir.mkdir(parents=True, exist_ok=True)
                 kp = kdir / "vitarg.desktop"
-                kp.write_text(kde_content, encoding="utf-8")
+                kp.write_text(kde_content, encoding="utf-8", newline="\n")
                 kp.chmod(0o755)
             except Exception:
                 pass

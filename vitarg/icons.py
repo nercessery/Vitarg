@@ -1,10 +1,10 @@
 """Vector icons for the tools wheel, drawn with QPainter (no image files needed)."""
+import math
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QPainter, QPen, QPainterPath, QColor
 
 
 def _arrow(p, x0, y0, x1, y1, s):
-    import math
     p.drawLine(QPointF(x0, y0), QPointF(x1, y1))
     a = math.atan2(y1 - y0, x1 - x0)
     for off in (0.55, -0.55):

@@ -1,6 +1,6 @@
 """Undo / Rollback manager for Vitarg: tracks recent file operations and safely reverts them."""
 from __future__ import annotations
-import os, shutil, sys, tempfile, time
+import os, shutil, sys, tempfile, threading, time, uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -26,10 +26,12 @@ class UndoAction:
 
 
 class UndoManager:
-    """Singleton undo manager keeping track of operations."""
+    """Singleton undo manager keeping track of operations (thread-safe)."""
     _instance: Optional[UndoManager] = None
+    _instance_lock = threading.Lock()
 
     def __init__(self, max_history: int = 15):
+        self._lock = threading.RLock()
         self.history: list[UndoAction] = []
         self.max_history = max_history
         self._backup_dir = Path(tempfile.gettempdir()) / "vitarg-backups"
@@ -62,9 +64,10 @@ class UndoManager:
 
     @classmethod
     def get(cls) -> UndoManager:
-        if cls._instance is None:
-            cls._instance = UndoManager()
-        return cls._instance
+        with cls._instance_lock:
+            if cls._instance is None:
+                cls._instance = UndoManager()
+            return cls._instance
 
     def record(self, description: str, created_files: list[str],
                overwritten_targets: Optional[list[str]] = None) -> UndoAction:
@@ -78,9 +81,12 @@ class UndoManager:
                 tp = Path(tgt)
                 if tp.exists():
                     try:
-                        bname = f"backup_{int(time.time()*1000)}_{tp.name}"
+                        bname = f"backup_{time.time_ns()}_{uuid.uuid4().hex[:8]}_{tp.name}"
                         bpath = self._backup_dir / bname
-                        shutil.copy2(tp, bpath)
+                        if tp.is_dir():
+                            shutil.copytree(tp, bpath)
+                        else:
+                            shutil.copy2(tp, bpath)
                         backups.append((str(bpath), str(tp)))
                     except Exception:
                         pass
@@ -89,32 +95,40 @@ class UndoManager:
             created_files=[str(Path(f).resolve()) for f in created_files if f],
             backups=backups
         )
-        self.history.append(action)
-        if len(self.history) > self.max_history:
-            oldest = self.history.pop(0)
-            self._cleanup_action_backups(oldest)
+        with self._lock:
+            self.history.append(action)
+            if len(self.history) > self.max_history:
+                oldest = self.history.pop(0)
+                self._cleanup_action_backups(oldest)
         return action
 
     def _cleanup_action_backups(self, action: UndoAction):
         for bpath, _ in action.backups:
             try:
-                Path(bpath).unlink(missing_ok=True)
+                bp = Path(bpath)
+                if bp.is_dir():
+                    shutil.rmtree(bp, ignore_errors=True)
+                else:
+                    bp.unlink(missing_ok=True)
             except Exception:
                 pass
 
     def can_undo(self) -> bool:
-        return len(self.history) > 0
+        with self._lock:
+            return len(self.history) > 0
 
     def last_description(self) -> str:
-        if not self.history:
-            return ""
-        return self.history[-1].description
+        with self._lock:
+            if not self.history:
+                return ""
+            return self.history[-1].description
 
     def undo(self) -> tuple[bool, str, list[str]]:
         """Undo the last recorded action. Returns (success, message, affected_paths)."""
-        if not self.history:
-            return False, "No actions to undo", []
-        action = self.history.pop()
+        with self._lock:
+            if not self.history:
+                return False, "No actions to undo", []
+            action = self.history.pop()
         affected = []
         errors = []
 
@@ -131,13 +145,22 @@ class UndoManager:
                 except Exception as e:
                     errors.append(f"Failed to delete {p.name}: {e}")
 
-        # 2. Restore overwritten files
+        # 2. Restore overwritten files or directories
         for bpath, orig in action.backups:
             bp, op = Path(bpath), Path(orig)
             if bp.exists():
                 try:
-                    shutil.copy2(bp, op)
-                    bp.unlink(missing_ok=True)
+                    op.parent.mkdir(parents=True, exist_ok=True)
+                    if bp.is_dir():
+                        if op.exists():
+                            shutil.rmtree(op) if op.is_dir() else op.unlink()
+                        shutil.copytree(bp, op)
+                        shutil.rmtree(bp, ignore_errors=True)
+                    else:
+                        if op.is_dir():
+                            shutil.rmtree(op)
+                        shutil.copy2(bp, op)
+                        bp.unlink(missing_ok=True)
                     affected.append(orig)
                 except Exception as e:
                     errors.append(f"Failed to restore {op.name}: {e}")

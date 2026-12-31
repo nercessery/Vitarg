@@ -19,6 +19,10 @@ if sys.platform == "win32":
     _user32 = ctypes.windll.user32
     _user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
     _user32.GetAsyncKeyState.restype = ctypes.c_short
+    _user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+    _user32.GetSystemMetrics.restype = ctypes.c_int
+    _user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+    _user32.GetCursorPos.restype = wintypes.BOOL
     _PT = wintypes.POINT()
 elif sys.platform.startswith("linux"):
     # Initialize X11 connection if DISPLAY is available (works on X11 and XWayland)
@@ -115,7 +119,43 @@ def _x11_pointer_state() -> tuple[int, int, int] | None:
     return None
 
 
-def _x11_vk_down(vk: int) -> bool:
+_x11_keycode_cache: dict[int, tuple[int, ...]] = {}
+
+
+def _x11_keycodes_for_vk(vk: int) -> tuple[int, ...]:
+    cached = _x11_keycode_cache.get(vk)
+    if cached is not None:
+        return cached
+    if not (_x11 and _x11_dpy):
+        return ()
+    keysyms = _VK_TO_X11_KEYSYMS.get(vk, ())
+    codes = []
+    for ks in keysyms:
+        try:
+            kc = _x11.XKeysymToKeycode(_x11_dpy, ks)
+            if kc and kc not in codes:
+                codes.append(kc)
+        except Exception:
+            pass
+    res = tuple(codes)
+    _x11_keycode_cache[vk] = res
+    return res
+
+
+def _x11_query_keymap() -> bytes | None:
+    if not (_x11 and _x11_dpy):
+        return None
+    import ctypes
+    with _x11_lock:
+        try:
+            keymap = (ctypes.c_char * 32)()
+            _x11.XQueryKeymap(_x11_dpy, keymap)
+            return bytes(keymap)
+        except Exception:
+            return None
+
+
+def _x11_vk_down(vk: int, keymap_raw: bytes | None = None) -> bool:
     if not (_x11 and _x11_dpy):
         return False
     # Mouse buttons via pointer mask: Button1Mask = (1<<8), Button3Mask = (1<<10)
@@ -126,21 +166,15 @@ def _x11_vk_down(vk: int) -> bool:
             return bool(mask & (1 << 8)) if vk == 0x01 else bool(mask & (1 << 10))
         return False
 
-    keysyms = _VK_TO_X11_KEYSYMS.get(vk, ())
-    if not keysyms:
+    codes = _x11_keycodes_for_vk(vk)
+    if not codes:
         return False
-    import ctypes
-    with _x11_lock:
-        try:
-            keymap = (ctypes.c_char * 32)()
-            _x11.XQueryKeymap(_x11_dpy, keymap)
-            raw = bytes(keymap)
-            for ks in keysyms:
-                kc = _x11.XKeysymToKeycode(_x11_dpy, ks)
-                if kc and (raw[kc >> 3] & (1 << (kc & 7))):
-                    return True
-        except Exception:
-            pass
+    raw = keymap_raw if keymap_raw is not None else _x11_query_keymap()
+    if not raw:
+        return False
+    for kc in codes:
+        if raw[kc >> 3] & (1 << (kc & 7)):
+            return True
     return False
 
 
@@ -188,19 +222,28 @@ def primary_button_down() -> bool:
 
 
 def cursor_pos() -> tuple[int, int]:
-    if _user32 and _PT:
+    """Return global cursor position in Qt logical coordinates when on the GUI thread."""
+    try:
+        from PySide6.QtCore import QThread
+        from PySide6.QtGui import QCursor, QGuiApplication
+        app = QGuiApplication.instance()
+        if app is not None and QThread.currentThread() == app.thread():
+            plat = (QGuiApplication.platformName() or "").lower()
+            if "wayland" not in plat:
+                p = QCursor.pos()
+                return (p.x(), p.y())
+    except Exception:
+        pass
+    if _user32:
         import ctypes
-        _user32.GetCursorPos(ctypes.byref(_PT))
-        return (_PT.x, _PT.y)
+        from ctypes import wintypes
+        pt = wintypes.POINT()
+        if _user32.GetCursorPos(ctypes.byref(pt)):
+            return (pt.x, pt.y)
     pt = _x11_pointer_state()
     if pt is not None:
         return (pt[0], pt[1])
-    try:
-        from PySide6.QtGui import QCursor
-        p = QCursor.pos()
-        return (p.x(), p.y())
-    except Exception:
-        return (0, 0)
+    return (0, 0)
 
 
 def name_down(name: str) -> bool:
@@ -208,6 +251,15 @@ def name_down(name: str) -> bool:
 
 
 def pressed_set(universe) -> set:
+    if not _user32 and _x11 and _x11_dpy:
+        # Single XQueryKeymap round-trip for the entire universe instead of one per key
+        raw = _x11_query_keymap()
+        out = set()
+        for n in universe:
+            vks = VK.get(n, ())
+            if any(_x11_vk_down(v, raw) or _qt_vk_down(v) for v in vks):
+                out.add(n)
+        return out
     return {n for n in universe if name_down(n)}
 
 

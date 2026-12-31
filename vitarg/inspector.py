@@ -88,7 +88,7 @@ def get_file_info(file_path: str | Path, compute_hash: bool = True) -> dict:
         "family": fam.capitalize(),
         "size_bytes": stat.st_size,
         "size_str": f"{format_size(stat.st_size)} ({stat.st_size:,} bytes)",
-        "created": datetime.datetime.fromtimestamp(stat.st_ctime).strftime("%Y-%m-%d %H:%M:%S"),
+        "created": datetime.datetime.fromtimestamp(getattr(stat, "st_birthtime", stat.st_ctime)).strftime("%Y-%m-%d %H:%M:%S"),
         "modified": datetime.datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
         "sha256": compute_sha256(p) if compute_hash else "Computing in background...",
         "media": {},
@@ -96,34 +96,51 @@ def get_file_info(file_path: str | Path, compute_hash: bool = True) -> dict:
     }
 
     # Image info
-    if fam == "image" or src_fmt in ("png", "jpg", "jpeg", "webp", "bmp", "tiff", "ico"):
+    if fam == "image" or src_fmt in ("png", "jpg", "jpeg", "webp", "bmp", "tiff", "ico", "heic", "svg"):
         try:
-            from PIL import Image, ImageOps, ExifTags
-            with Image.open(p) as im:
-                w, h = im.width, im.height
-                mp = (w * h) / 1_000_000.0
-                gcd = math.gcd(w, h)
-                ratio = f"{w // gcd}:{h // gcd}" if gcd > 0 else "N/A"
-                if w / max(1, h) in (16 / 9, 1.7777777777777777): ratio = "16:9"
-                elif w / max(1, h) in (4 / 3, 1.3333333333333333): ratio = "4:3"
-                elif w == h: ratio = "1:1"
+            if src_fmt == "svg":
+                fz = engine._fitz()
+                with fz.open(str(p)) as doc:
+                    if len(doc) > 0:
+                        w = max(1, int(round(doc[0].rect.width)))
+                        h = max(1, int(round(doc[0].rect.height)))
+                        gcd = math.gcd(w, h)
+                        info["media"]["Dimensions"] = f"{w} × {h} px (vector)"
+                        info["media"]["Aspect Ratio"] = f"{w // gcd}:{h // gcd}" if gcd > 0 else "N/A"
+                        info["media"]["Format Spec"] = "Scalable Vector Graphics (SVG)"
+            else:
+                if src_fmt == "heic":
+                    try:
+                        import pillow_heif
+                        pillow_heif.register_heif_opener()
+                    except ImportError:
+                        pass
+                from PIL import Image, ExifTags
+                with Image.open(p) as im:
+                    w, h = im.width, im.height
+                    mp = (w * h) / 1_000_000.0
+                    gcd = math.gcd(w, h)
+                    ratio = f"{w // gcd}:{h // gcd}" if gcd > 0 else "N/A"
+                    if w / max(1, h) in (16 / 9, 1.7777777777777777): ratio = "16:9"
+                    elif w / max(1, h) in (4 / 3, 1.3333333333333333): ratio = "4:3"
+                    elif w == h: ratio = "1:1"
 
-                info["media"]["Dimensions"] = f"{w} × {h} pixels"
-                info["media"]["Megapixels"] = f"{mp:.2f} MP"
-                info["media"]["Aspect Ratio"] = ratio
-                info["media"]["Color Mode"] = im.mode
-                info["media"]["Format Spec"] = im.format_description or im.format or src_fmt.upper()
-                if hasattr(im, "n_frames"):
-                    info["media"]["Frames"] = str(im.n_frames)
+                    info["media"]["Dimensions"] = f"{w} × {h} pixels"
+                    info["media"]["Megapixels"] = f"{mp:.2f} MP"
+                    info["media"]["Aspect Ratio"] = ratio
+                    info["media"]["Color Mode"] = im.mode
+                    info["media"]["Format Spec"] = im.format_description or im.format or src_fmt.upper()
+                    if hasattr(im, "n_frames"):
+                        info["media"]["Frames"] = str(im.n_frames)
 
-                # EXIF tags
-                ex = im.getexif()
-                if ex:
-                    for tag_id, val in ex.items():
-                        tag_name = ExifTags.TAGS.get(tag_id, str(tag_id))
-                        if isinstance(val, (bytes, bytearray)):
-                            continue
-                        info["metadata"][str(tag_name)] = str(val)
+                    # EXIF tags
+                    ex = im.getexif()
+                    if ex:
+                        for tag_id, val in ex.items():
+                            tag_name = ExifTags.TAGS.get(tag_id, str(tag_id))
+                            if isinstance(val, (bytes, bytearray)):
+                                continue
+                            info["metadata"][str(tag_name)] = str(val)
         except Exception as e:
             info["media"]["Error"] = f"Image analysis failed: {e}"
 
@@ -151,8 +168,8 @@ def get_file_info(file_path: str | Path, compute_hash: bool = True) -> dict:
     # PDF info
     if src_fmt == "pdf":
         try:
-            import fitz
-            with fitz.open(p) as doc:
+            fz = engine._fitz()
+            with fz.open(p) as doc:
                 info["media"]["Page Count"] = str(len(doc))
                 info["media"]["PDF Version"] = str(doc.metadata.get("format", "PDF"))
                 for k, v in doc.metadata.items():
@@ -271,7 +288,7 @@ class InspectorDialog(Panel):
         self.body.addLayout(btn_row)
 
         if _HAS_QT and self.file_path.is_file():
-            self.hash_thread = HashThread(self.file_path)
+            self.hash_thread = HashThread(self.file_path, parent=self)
             self.hash_thread.finished.connect(self._on_hash_computed)
             self.hash_thread.start()
 
@@ -281,22 +298,21 @@ class InspectorDialog(Panel):
             self._sha_item.setText(digest)
             self._sha_item.setToolTip(digest)
 
-    def closeEvent(self, e):
+    def _stop_hash_thread(self):
         if hasattr(self, "hash_thread") and self.hash_thread and self.hash_thread.isRunning():
             self.hash_thread.cancel()
             self.hash_thread.wait(1000)
+
+    def closeEvent(self, e):
+        self._stop_hash_thread()
         super().closeEvent(e)
 
     def reject(self):
-        if hasattr(self, "hash_thread") and self.hash_thread and self.hash_thread.isRunning():
-            self.hash_thread.cancel()
-            self.hash_thread.wait(1000)
+        self._stop_hash_thread()
         super().reject()
 
     def accept(self):
-        if hasattr(self, "hash_thread") and self.hash_thread and self.hash_thread.isRunning():
-            self.hash_thread.cancel()
-            self.hash_thread.wait(1000)
+        self._stop_hash_thread()
         super().accept()
 
     def _make_table(self, items: list[tuple[str, str]]) -> QTableWidget:
@@ -345,10 +361,10 @@ class InspectorDialog(Panel):
     def _open_folder(self):
         try:
             if sys.platform == "win32":
-                subprocess.Popen(f'explorer /select,"{self.file_path}"')
+                subprocess.Popen(["explorer", "/select,", str(self.file_path)])
             elif sys.platform == "darwin":
                 subprocess.Popen(["open", str(self.file_path.parent)])
             else:
-                subprocess.Popen(["xdg-open", str(self.file_path.parent)])
+                subprocess.Popen(["xdg-open", str(self.file_path.parent)], env=engine.clean_subprocess_env())
         except Exception as e:
             QMessageBox.warning(self, "Error", f"Could not open folder: {e}")

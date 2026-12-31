@@ -2,12 +2,12 @@
 
 Once the wheel is shown, releasing the trigger key (e.g. Shift or Alt+Shift) or releasing the mouse button
 does NOT close the wheel — it stays open until the user clicks outside the wheel, presses Esc, or selects a petal."""
-import os, subprocess, sys, threading, time
+import os, shutil, subprocess, sys, threading, time
 
 from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtGui import QCursor
 
-from . import keys
+from . import engine, keys
 from .settings import normalize
 
 EXPLORER_CLASSES = {"CabinetWClass", "ExploreWClass", "Progman", "WorkerW"}
@@ -19,10 +19,13 @@ LINUX_FILE_MANAGERS = {
 DRAG_THRESHOLD_PX = 8
 
 _user32 = None
+_xprop_bin = None
 if sys.platform == "win32":
     import ctypes
     _user32 = ctypes.windll.user32
     _buf = ctypes.create_unicode_buffer(256)
+elif sys.platform.startswith("linux"):
+    _xprop_bin = shutil.which("xprop")
 
 
 def _fg_info() -> tuple[int, str]:
@@ -30,18 +33,19 @@ def _fg_info() -> tuple[int, str]:
         hwnd = _user32.GetForegroundWindow()
         _user32.GetClassNameW(hwnd, _buf, 256)
         return hwnd, _buf.value
-    if sys.platform.startswith("linux") and os.environ.get("DISPLAY"):
+    if sys.platform.startswith("linux") and _xprop_bin and os.environ.get("DISPLAY"):
         try:
+            env = engine.clean_subprocess_env()
             r = subprocess.run(
-                ["xprop", "-root", "_NET_ACTIVE_WINDOW"],
-                capture_output=True, text=True, timeout=0.15,
+                [_xprop_bin, "-root", "_NET_ACTIVE_WINDOW"],
+                capture_output=True, text=True, timeout=0.10, env=env,
             )
             if r.returncode == 0 and "#" in r.stdout:
-                win_id = r.stdout.split("#")[-1].strip().split()[0]
+                win_id = r.stdout.split("#")[-1].strip().split()[0].rstrip(",")
                 if win_id and win_id != "0x0":
                     r2 = subprocess.run(
-                        ["xprop", "-id", win_id, "WM_CLASS"],
-                        capture_output=True, text=True, timeout=0.15,
+                        [_xprop_bin, "-id", win_id, "WM_CLASS"],
+                        capture_output=True, text=True, timeout=0.10, env=env,
                     )
                     if r2.returncode == 0:
                         return int(win_id, 16), r2.stdout.lower()
@@ -138,6 +142,8 @@ class DragMonitor(QObject):
             self.shown = None                        # kind currently shown during this drag cycle
             self.pending_kind = None                 # remembers trigger tapped during drag even after key release
             self.origin = (0, 0)
+            self._last_pos = (0, 0)
+            self._btn_was_down = False
             self.sel: list[str] = []
             self.suppressed = False
             self.token = 0
@@ -153,12 +159,15 @@ class DragMonitor(QObject):
                     return
             paths = explorer_selection(hwnd, cls)
             if paths:
+                emit_args = None
                 with self._lock:
                     if token == self.token:
                         self.sel = list(paths)
                         if self.shown:
-                            p = QCursor.pos()
-                            self.trigger.emit(self.shown, list(paths), p.x(), p.y())
+                            lx, ly = self._last_pos
+                            emit_args = (self.shown, list(paths), lx, ly)
+                if emit_args is not None:
+                    self.trigger.emit(*emit_args)
                 return
 
     def _tick(self):
@@ -166,24 +175,28 @@ class DragMonitor(QObject):
         if not s.enabled:
             return
 
+        down = keys.primary_button_down()
+
         # If Esc is pressed while the wheel is shown, dismiss immediately
         if keys.key_down(0x1B):
             if self.shown is not None or (self.wheel is not None and self.wheel.isVisible()):
-                self.suppressed = True
+                with self._lock:
+                    self.suppressed = down       # only suppress re-opening during the current held drag
+                    self.shown = None
                 self.cancelled.emit()
-                self.shown = None
             return
 
         # If the wheel is already latched & visible (and we are not in the middle of the initial drag that opened it),
         # let the wheel handle its own clicks (center toggle, petal click, outside click dismissal).
         if self.wheel is not None and self.wheel.isVisible() and self.shown is None:
+            if not down and (self._btn_was_down or self.suppressed):
+                self._reset()
             return
 
-        down = keys.primary_button_down()
         if not down:
             if self.timer.interval() != 33:
                 self.timer.setInterval(33)
-            if self.armed or self.shown:
+            if self.armed or self.shown or self.suppressed or self._btn_was_down:
                 if self.shown:
                     # Mouse button released: latch the wheel open rather than closing it!
                     self.released.emit()
@@ -193,14 +206,17 @@ class DragMonitor(QObject):
         if self.suppressed:
             return
 
-        if not self.armed and self.shown is None:             # rising edge of mouse press
+        if not self._btn_was_down and not self.armed and self.shown is None:   # rising edge of mouse press
+            self._btn_was_down = True
             hwnd, cls = _fg_info()
             if sys.platform == "win32":
                 self.armed = cls in EXPLORER_CLASSES
             else:
                 self.armed = _is_linux_fm_or_desktop(cls)
-            self.origin = keys.cursor_pos()
+            pos = keys.cursor_pos()
+            self.origin = pos
             with self._lock:
+                self._last_pos = pos
                 self.sel = []
                 self.token += 1
                 curr_token = self.token
@@ -234,17 +250,19 @@ class DragMonitor(QObject):
             return
 
         x, y = keys.cursor_pos()
-        moved = max(abs(x - self.origin[0]), abs(y - self.origin[1]))
         with self._lock:
+            self._last_pos = (x, y)
             current_sel = list(self.sel)
+        moved = max(abs(x - self.origin[0]), abs(y - self.origin[1]))
         is_drag = (_drag_image_present() or self.armed) and (
             (bool(current_sel) and moved >= DRAG_THRESHOLD_PX)
             or (moved >= 24)
         )
         if self.shown is None and not is_drag:
             return
-        self.shown = effective_kind
-        gx, gy = keys.cursor_pos()
+        with self._lock:
+            self.shown = effective_kind
+        gx, gy = x, y
         if gx == 0 and gy == 0:
             p = QCursor.pos()
             gx, gy = p.x(), p.y()

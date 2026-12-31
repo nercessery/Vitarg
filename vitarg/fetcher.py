@@ -12,12 +12,15 @@ import stat
 import sys
 import tarfile
 import tempfile
+import threading
 import urllib.request
 from pathlib import Path
 from typing import Optional
 
 USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 WINDOWS_EXTENSIONS = (".exe", ".dll", ".bat", ".cmd", ".msi", ".ps1", ".vbs")
+_FFMPEG_LOCK = threading.Lock()
+_PANDOC_LOCK = threading.Lock()
 
 
 def get_linux_arch() -> str:
@@ -70,6 +73,9 @@ def purge_windows_binaries(directory: Optional[Path] = None) -> int:
         dirs_to_check.append(Path(directory))
     try:
         from . import engine
+        xdg_data = os.environ.get("XDG_DATA_HOME")
+        if xdg_data:
+            dirs_to_check.append(Path(xdg_data) / "vitarg" / "tools")
         dirs_to_check.extend([
             engine.app_dir() / "tools",
             Path(sys.executable).parent / "tools",
@@ -104,19 +110,25 @@ def purge_windows_binaries(directory: Optional[Path] = None) -> int:
 
 def _is_writable_and_executable_dir(d: Path) -> bool:
     """Verify that directory d is writable AND not mounted with 'noexec' on Linux."""
+    test_file: Optional[Path] = None
     try:
         d.mkdir(parents=True, exist_ok=True)
-        test_file = d / ".exec_test"
+        test_file = d / f".exec_test_{os.getpid()}_{threading.get_ident()}"
         test_file.write_bytes(b"#!/bin/sh\nexit 0\n")
         if sys.platform != "win32":
             test_file.chmod(0o755)
             can_exec = os.access(test_file, os.X_OK)
         else:
             can_exec = True
-        test_file.unlink(missing_ok=True)
         return can_exec
     except Exception:
         return False
+    finally:
+        if test_file is not None:
+            try:
+                test_file.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def get_default_tools_dir() -> Path:
@@ -156,12 +168,19 @@ def download_stream(url: str, dest_path: Path) -> None:
             raise RuntimeError(f"Refusing to download Windows executable on Linux: {url}")
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=120) as resp, open(dest_path, "wb") as out:
-        while True:
-            chunk = resp.read(1024 * 512)
-            if not chunk:
-                break
-            out.write(chunk)
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp, open(dest_path, "wb") as out:
+            while True:
+                chunk = resp.read(1024 * 512)
+                if not chunk:
+                    break
+                out.write(chunk)
+    except Exception:
+        try:
+            dest_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def make_executable(p: Path) -> None:
@@ -204,82 +223,88 @@ def fetch_linux_ffmpeg(target_dir: Optional[Path] = None) -> tuple[Path, Path]:
     if sys.platform == "win32":
         raise RuntimeError("fetch_linux_ffmpeg is only supported on Linux.")
 
-    tools_dir = target_dir or get_default_tools_dir()
-    tools_dir.mkdir(parents=True, exist_ok=True)
-    purge_windows_binaries(tools_dir)
+    with _FFMPEG_LOCK:
+        tools_dir = target_dir or get_default_tools_dir()
+        tools_dir.mkdir(parents=True, exist_ok=True)
+        purge_windows_binaries(tools_dir)
 
-    ffmpeg_bin = tools_dir / "ffmpeg"
-    ffprobe_bin = tools_dir / "ffprobe"
+        ffmpeg_bin = tools_dir / "ffmpeg"
+        ffprobe_bin = tools_dir / "ffprobe"
 
-    if is_valid_linux_binary(ffmpeg_bin) and is_valid_linux_binary(ffprobe_bin):
+        if is_valid_linux_binary(ffmpeg_bin) and is_valid_linux_binary(ffprobe_bin):
+            make_executable(ffmpeg_bin)
+            make_executable(ffprobe_bin)
+            return ffmpeg_bin, ffprobe_bin
+
+        arch = get_linux_arch()
+        urls: list[str] = []
+        api_url = _resolve_btbn_linux_ffmpeg_url(arch)
+        if api_url:
+            urls.append(api_url)
+
+        if arch == "arm64":
+            urls.extend([
+                "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linuxarm64-gpl.tar.xz",
+                "https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-arm64-static.tar.xz",
+            ])
+        else:
+            urls.extend([
+                "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz",
+                "https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz",
+            ])
+
+        # Deduplicate while preserving order
+        seen_urls = set()
+        unique_urls = [u for u in urls if not (u in seen_urls or seen_urls.add(u))]
+
+        tmp_dir = Path(tempfile.mkdtemp(prefix="vitarg_ffmpeg_dl_"))
+        tar_path = tmp_dir / "ffmpeg-linux.tar.xz"
+        success = False
+
+        try:
+            for url in unique_urls:
+                try:
+                    if tar_path.exists():
+                        tar_path.unlink(missing_ok=True)
+                    download_stream(url, tar_path)
+                    with tarfile.open(tar_path, "r:xz") as tf:
+                        for member in tf.getmembers():
+                            if not member.isfile():
+                                continue
+                            base = os.path.basename(member.name)
+                            if base.lower().endswith(WINDOWS_EXTENSIONS):
+                                continue
+                            if base in ("ffmpeg", "ffprobe") and member.size > 100_000:
+                                f_obj = tf.extractfile(member)
+                                if f_obj:
+                                    tmp_bin = tools_dir / f".tmp_{base}_{os.getpid()}_{threading.get_ident()}"
+                                    try:
+                                        with f_obj, open(tmp_bin, "wb") as out_f:
+                                            shutil.copyfileobj(f_obj, out_f, length=1024 * 512)
+                                        if is_valid_linux_binary(tmp_bin):
+                                            target = tools_dir / base
+                                            os.replace(tmp_bin, target)
+                                            make_executable(target)
+                                        else:
+                                            tmp_bin.unlink(missing_ok=True)
+                                    except Exception:
+                                        tmp_bin.unlink(missing_ok=True)
+                                        raise
+                    if is_valid_linux_binary(ffmpeg_bin) and is_valid_linux_binary(ffprobe_bin):
+                        success = True
+                        break
+                except Exception:
+                    if tar_path.exists():
+                        tar_path.unlink(missing_ok=True)
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+        if not success or not is_valid_linux_binary(ffmpeg_bin) or not is_valid_linux_binary(ffprobe_bin):
+            raise RuntimeError("Failed to download Linux standalone FFmpeg/FFprobe ELF binaries from GitHub/mirror.")
+
         make_executable(ffmpeg_bin)
         make_executable(ffprobe_bin)
         return ffmpeg_bin, ffprobe_bin
-
-    arch = get_linux_arch()
-    urls: list[str] = []
-    api_url = _resolve_btbn_linux_ffmpeg_url(arch)
-    if api_url:
-        urls.append(api_url)
-
-    if arch == "arm64":
-        urls.extend([
-            "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linuxarm64-gpl.tar.xz",
-            "https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-arm64-static.tar.xz",
-        ])
-    else:
-        urls.extend([
-            "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz",
-            "https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz",
-        ])
-
-    # Deduplicate while preserving order
-    seen_urls = set()
-    unique_urls = [u for u in urls if not (u in seen_urls or seen_urls.add(u))]
-
-    tmp_dir = Path(tempfile.mkdtemp(prefix="vitarg_ffmpeg_dl_"))
-    tar_path = tmp_dir / "ffmpeg-linux.tar.xz"
-    success = False
-
-    try:
-        for url in unique_urls:
-            try:
-                if tar_path.exists():
-                    tar_path.unlink(missing_ok=True)
-                download_stream(url, tar_path)
-                with tarfile.open(tar_path, "r:xz") as tf:
-                    for member in tf.getmembers():
-                        if not member.isfile():
-                            continue
-                        base = os.path.basename(member.name)
-                        if base.lower().endswith(WINDOWS_EXTENSIONS):
-                            continue
-                        if base in ("ffmpeg", "ffprobe") and member.size > 100_000:
-                            f_obj = tf.extractfile(member)
-                            if f_obj:
-                                tmp_bin = tools_dir / f".tmp_{base}"
-                                tmp_bin.write_bytes(f_obj.read())
-                                if is_valid_linux_binary(tmp_bin):
-                                    target = tools_dir / base
-                                    os.replace(tmp_bin, target)
-                                    make_executable(target)
-                                else:
-                                    tmp_bin.unlink(missing_ok=True)
-                if is_valid_linux_binary(ffmpeg_bin) and is_valid_linux_binary(ffprobe_bin):
-                    success = True
-                    break
-            except Exception:
-                if tar_path.exists():
-                    tar_path.unlink(missing_ok=True)
-    finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-
-    if not success or not is_valid_linux_binary(ffmpeg_bin) or not is_valid_linux_binary(ffprobe_bin):
-        raise RuntimeError("Failed to download Linux standalone FFmpeg/FFprobe ELF binaries from GitHub/mirror.")
-
-    make_executable(ffmpeg_bin)
-    make_executable(ffprobe_bin)
-    return ffmpeg_bin, ffprobe_bin
 
 
 def fetch_linux_pandoc(target_dir: Optional[Path] = None) -> Path:
@@ -287,85 +312,91 @@ def fetch_linux_pandoc(target_dir: Optional[Path] = None) -> Path:
     if sys.platform == "win32":
         raise RuntimeError("fetch_linux_pandoc is only supported on Linux.")
 
-    tools_dir = target_dir or get_default_tools_dir()
-    tools_dir.mkdir(parents=True, exist_ok=True)
-    purge_windows_binaries(tools_dir)
+    with _PANDOC_LOCK:
+        tools_dir = target_dir or get_default_tools_dir()
+        tools_dir.mkdir(parents=True, exist_ok=True)
+        purge_windows_binaries(tools_dir)
 
-    pandoc_bin = tools_dir / "pandoc"
+        pandoc_bin = tools_dir / "pandoc"
 
-    if is_valid_linux_binary(pandoc_bin):
+        if is_valid_linux_binary(pandoc_bin):
+            make_executable(pandoc_bin)
+            return pandoc_bin
+
+        arch = get_linux_arch()
+        arch_token = f"linux-{arch}"
+        urls: list[str] = []
+
+        try:
+            req = urllib.request.Request(
+                "https://api.github.com/repos/jgm/pandoc/releases/latest",
+                headers={"User-Agent": USER_AGENT, "Accept": "application/vnd.github+json"},
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                for a in data.get("assets", []):
+                    name = a.get("name", "").lower()
+                    if arch_token in name and name.endswith(".tar.gz") and not name.endswith(WINDOWS_EXTENSIONS):
+                        dl_url = a.get("browser_download_url")
+                        if dl_url:
+                            urls.append(dl_url)
+                            break
+        except Exception:
+            pass
+
+        urls.extend([
+            f"https://github.com/jgm/pandoc/releases/download/3.6.4/pandoc-3.6.4-linux-{arch}.tar.gz",
+            f"https://github.com/jgm/pandoc/releases/download/3.6.3/pandoc-3.6.3-linux-{arch}.tar.gz",
+        ])
+
+        seen_urls = set()
+        unique_urls = [u for u in urls if not (u in seen_urls or seen_urls.add(u))]
+
+        tmp_dir = Path(tempfile.mkdtemp(prefix="vitarg_pandoc_dl_"))
+        tar_path = tmp_dir / "pandoc-linux.tar.gz"
+        success = False
+
+        try:
+            for pandoc_url in unique_urls:
+                try:
+                    if tar_path.exists():
+                        tar_path.unlink(missing_ok=True)
+                    download_stream(pandoc_url, tar_path)
+                    with tarfile.open(tar_path, "r:gz") as tf:
+                        for member in tf.getmembers():
+                            if not member.isfile():
+                                continue
+                            base = os.path.basename(member.name)
+                            if base == "pandoc" and member.size > 100_000:
+                                f_obj = tf.extractfile(member)
+                                if f_obj:
+                                    tmp_bin = tools_dir / f".tmp_pandoc_{os.getpid()}_{threading.get_ident()}"
+                                    try:
+                                        with f_obj, open(tmp_bin, "wb") as out_f:
+                                            shutil.copyfileobj(f_obj, out_f, length=1024 * 512)
+                                        if is_valid_linux_binary(tmp_bin):
+                                            os.replace(tmp_bin, pandoc_bin)
+                                            make_executable(pandoc_bin)
+                                            success = True
+                                            break
+                                        else:
+                                            tmp_bin.unlink(missing_ok=True)
+                                    except Exception:
+                                        tmp_bin.unlink(missing_ok=True)
+                                        raise
+                    if success and is_valid_linux_binary(pandoc_bin):
+                        break
+                except Exception:
+                    if tar_path.exists():
+                        tar_path.unlink(missing_ok=True)
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+        if not success or not is_valid_linux_binary(pandoc_bin):
+            raise RuntimeError("Failed to download Linux standalone Pandoc ELF binary.")
+
         make_executable(pandoc_bin)
         return pandoc_bin
-
-    arch = get_linux_arch()
-    arch_token = f"linux-{arch}"
-    urls: list[str] = []
-
-    try:
-        req = urllib.request.Request(
-            "https://api.github.com/repos/jgm/pandoc/releases/latest",
-            headers={"User-Agent": USER_AGENT, "Accept": "application/vnd.github+json"},
-        )
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            for a in data.get("assets", []):
-                name = a.get("name", "").lower()
-                if arch_token in name and name.endswith(".tar.gz") and not name.endswith(WINDOWS_EXTENSIONS):
-                    dl_url = a.get("browser_download_url")
-                    if dl_url:
-                        urls.append(dl_url)
-                        break
-    except Exception:
-        pass
-
-    urls.extend([
-        f"https://github.com/jgm/pandoc/releases/download/3.14/pandoc-3.14-linux-{arch}.tar.gz",
-        f"https://github.com/jgm/pandoc/releases/download/3.6.4/pandoc-3.6.4-linux-{arch}.tar.gz",
-    ])
-
-    seen_urls = set()
-    unique_urls = [u for u in urls if not (u in seen_urls or seen_urls.add(u))]
-
-    tmp_dir = Path(tempfile.mkdtemp(prefix="vitarg_pandoc_dl_"))
-    tar_path = tmp_dir / "pandoc-linux.tar.gz"
-    success = False
-
-    try:
-        for pandoc_url in unique_urls:
-            try:
-                if tar_path.exists():
-                    tar_path.unlink(missing_ok=True)
-                download_stream(pandoc_url, tar_path)
-                with tarfile.open(tar_path, "r:gz") as tf:
-                    for member in tf.getmembers():
-                        if not member.isfile():
-                            continue
-                        base = os.path.basename(member.name)
-                        if base == "pandoc" and member.size > 100_000:
-                            f_obj = tf.extractfile(member)
-                            if f_obj:
-                                tmp_bin = tools_dir / ".tmp_pandoc"
-                                tmp_bin.write_bytes(f_obj.read())
-                                if is_valid_linux_binary(tmp_bin):
-                                    os.replace(tmp_bin, pandoc_bin)
-                                    make_executable(pandoc_bin)
-                                    success = True
-                                    break
-                                else:
-                                    tmp_bin.unlink(missing_ok=True)
-                if success and is_valid_linux_binary(pandoc_bin):
-                    break
-            except Exception:
-                if tar_path.exists():
-                    tar_path.unlink(missing_ok=True)
-    finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-
-    if not success or not is_valid_linux_binary(pandoc_bin):
-        raise RuntimeError("Failed to download Linux standalone Pandoc ELF binary.")
-
-    make_executable(pandoc_bin)
-    return pandoc_bin
 
 
 def ensure_linux_tool(name: str) -> Optional[str]:

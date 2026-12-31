@@ -3,17 +3,57 @@ On Linux, strictly ignores Windows .exe / .msi installers and Windows delta .zip
 and only selects native Linux packages (.tar.gz, .AppImage, .deb, .rpm).
 """
 from __future__ import annotations
-import hashlib, json, os, platform, re, shutil, stat, subprocess, sys, tarfile, tempfile, threading, time, zipfile
+import hashlib, json, os, platform, re, shlex, shutil, stat, subprocess, sys, tarfile, tempfile, threading, time, zipfile
 from pathlib import Path
 from typing import Optional
 import urllib.request
 import urllib.error
 
-from . import engine
+from . import engine, __version__
 
 GITHUB_REPOS = ["nercessery/Vitarg"]
-USER_AGENT = "Vitarg-App/1.0.5"
+USER_AGENT = f"Vitarg-App/{__version__}"
 WINDOWS_EXTS = (".exe", ".msi", ".bat", ".cmd", ".ps1", ".vbs", ".dll")
+
+
+def _install_root() -> Path:
+    """Return the actual Vitarg installation root (handles PyInstaller 6+ _internal layout)."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return engine.app_dir()
+
+
+def _safe_extract_tar_member(tf: tarfile.TarFile, member: tarfile.TarInfo, staging_dir: Path) -> bool:
+    """Safely extract a single tar member into staging_dir, blocking path/symlink traversal and Windows files."""
+    if not member.name or member.name.startswith("/") or "\\" in member.name:
+        return False
+    parts = Path(member.name).parts
+    if ".." in parts:
+        return False
+    if member.name.lower().endswith(WINDOWS_EXTS):
+        return False
+    if member.isdev() or member.ischr() or member.isblk() or member.isfifo():
+        return False
+    dest = (staging_dir / member.name).resolve()
+    root_resolved = staging_dir.resolve()
+    try:
+        dest.relative_to(root_resolved)
+    except ValueError:
+        return False
+    if member.issym() or member.islnk():
+        link_target = Path(member.linkname)
+        if link_target.is_absolute():
+            return False
+        resolved_link = (dest.parent / link_target).resolve() if member.issym() else (root_resolved / link_target).resolve()
+        try:
+            resolved_link.relative_to(root_resolved)
+        except ValueError:
+            return False
+    try:
+        tf.extract(member, staging_dir, filter="data")
+    except TypeError:
+        tf.extract(member, staging_dir)
+    return True
 
 try:
     from PySide6.QtCore import Qt, QThread, Signal, QTimer
@@ -88,7 +128,7 @@ def compute_file_sha256(path: Path) -> str:
         return ""
 
 
-def generate_manifest(app_root: Path, version: str = "1.0.5") -> dict:
+def generate_manifest(app_root: Path, version: str = __version__) -> dict:
     """Generate a manifest mapping relative file paths to their size and SHA-256 hash."""
     app_root = Path(app_root).resolve()
     manifest = {
@@ -177,7 +217,10 @@ def clean_stale_temp_installers(max_age_seconds: int = 1800) -> int:
     temp_dir = Path(tempfile.gettempdir())
     now = time.time()
     removed = 0
-    patterns = ("Vitarg-Setup*.exe", "Vitarg*.exe", "Vitarg-*.zip", "Vitarg-*.tar.gz", "vitarg_staged*")
+    patterns = (
+        "Vitarg-Setup*.exe", "Vitarg*.exe", "Vitarg-*.zip", "Vitarg-*.tar.gz",
+        "vitarg_staged*", "vitarg_linux_upd_*", "vitarg_apply_linux_update*.sh",
+    )
     for pat in patterns:
         for p in temp_dir.glob(pat):
             try:
@@ -213,10 +256,11 @@ def check_github_update_detailed(current_version: str) -> tuple[Optional[dict], 
                     if resp.status == 200:
                         raw = json.loads(resp.read().decode("utf-8"))
                         if isinstance(raw, list):
-                            if not raw:
+                            published = [r for r in raw if not r.get("draft")]
+                            if not published:
                                 last_err = f"No releases published yet on {repo}."
                                 continue
-                            data = raw[0]
+                            data = published[0]
                         else:
                             data = raw
 
@@ -256,15 +300,16 @@ def check_github_update_detailed(current_version: str) -> tuple[Optional[dict], 
                             else:
                                 # Linux: strictly filter out any Windows .exe / .msi / Windows delta zip assets
                                 mach = platform.machine().lower()
-                                is_arm = mach in ("aarch64", "arm64")
+                                is_arm = mach in ("aarch64", "arm64", "armv8b", "armv8l")
                                 arch_tokens = ("arm64", "aarch64") if is_arm else ("x86_64", "amd64", "linux64")
+                                wrong_arch_tokens = ("x86_64", "amd64", "linux64") if is_arm else ("arm64", "aarch64")
                                 linux_candidates = []
                                 for a in assets:
                                     name = a.get("name", "").lower()
                                     if name == "manifest.json":
                                         manifest_asset = a
                                         continue
-                                    if _is_linux_compatible_asset(name):
+                                    if _is_linux_compatible_asset(name) and not any(tok in name for tok in wrong_arch_tokens):
                                         linux_candidates.append(a)
 
                                 # Prefer architecture-matched .tar.gz or .AppImage
@@ -348,14 +393,18 @@ class DownloadThread(QThread):
         self._cancelled = True
 
     def run(self):
+        safe_name = Path(self.filename).name
+        if not safe_name or safe_name in (".", ".."):
+            self.failed.emit("Invalid update filename.")
+            return
         if sys.platform != "win32":
-            low_fn = self.filename.lower()
+            low_fn = safe_name.lower()
             low_url = self.url.lower().split("?", 1)[0]
             if low_fn.endswith(WINDOWS_EXTS) or low_url.endswith(WINDOWS_EXTS) or _is_windows_only_asset(low_fn):
                 self.failed.emit("Blocked Windows .exe package download on Linux.")
                 return
 
-        target = Path(tempfile.gettempdir()) / self.filename
+        target = Path(tempfile.gettempdir()) / safe_name
         try:
             headers = {"User-Agent": USER_AGENT}
             req = urllib.request.Request(self.url, headers=headers)
@@ -488,7 +537,7 @@ class UpdateDialog(Panel):
             QTimer.singleShot(500, lambda: self._apply_update_and_exit(downloaded_path))
         else:
             dl_p = Path(downloaded_path)
-            target_dir = engine.app_dir()
+            target_dir = _install_root()
             can_write = os.access(target_dir, os.W_OK)
             if can_write and dl_p.name.lower().endswith((".tar.gz", ".tgz")):
                 self.status.setText("Download complete! Extracting Linux update...")
@@ -507,7 +556,9 @@ class UpdateDialog(Panel):
                     self.btn_update.clicked.disconnect()
                 except Exception:
                     pass
-                self.btn_update.clicked.connect(lambda: subprocess.Popen(["xdg-open", str(dl_p.parent)]))
+                self.btn_update.clicked.connect(
+                    lambda: subprocess.Popen(["xdg-open", str(dl_p.parent)], env=engine.clean_subprocess_env())
+                )
 
     def _apply_linux_update(self, dl_p: Path, target_dir: Path):
         """Extract Linux .tar.gz update, strip any .exe files, copy over target_dir, and restart."""
@@ -515,11 +566,7 @@ class UpdateDialog(Panel):
         try:
             with tarfile.open(dl_p, "r:gz") as tf:
                 for member in tf.getmembers():
-                    if member.name.startswith("/") or ".." in member.name.split("/"):
-                        continue
-                    if member.name.lower().endswith(WINDOWS_EXTS):
-                        continue
-                    tf.extract(member, staging_dir)
+                    _safe_extract_tar_member(tf, member, staging_dir)
 
             # Locate inner Vitarg directory if wrapped in top-level folder
             src_root = staging_dir / "Vitarg" if (staging_dir / "Vitarg").is_dir() else staging_dir
@@ -527,21 +574,36 @@ class UpdateDialog(Panel):
                 if item.is_file() and item.suffix.lower() in WINDOWS_EXTS:
                     item.unlink(missing_ok=True)
 
-            sh_path = Path(tempfile.gettempdir()) / "vitarg_apply_linux_update.sh"
-            exe_cmd = f'"{target_dir / "Vitarg"}"' if (target_dir / "Vitarg").exists() else f'"{sys.executable}" "{target_dir / "run_vitarg.py"}"'
+            sh_path = staging_dir / "apply_update.sh"
+            if (target_dir / "Vitarg").exists() or (src_root / "Vitarg").exists():
+                exe_cmd = shlex.quote(str(target_dir / "Vitarg"))
+            else:
+                exe_cmd = f"{shlex.quote(sys.executable)} {shlex.quote(str(target_dir / 'run_vitarg.py'))}"
+
+            q_src = shlex.quote(str(src_root))
+            q_tgt = shlex.quote(str(target_dir))
+            q_stg = shlex.quote(str(staging_dir))
+            q_dl = shlex.quote(str(dl_p))
+            pid = os.getpid()
+
             sh_content = (
-                "#!/bin/bash\n"
-                "sleep 1\n"
-                f'cp -rf "{src_root}/"* "{target_dir}/" 2>/dev/null || true\n'
-                f'find "{target_dir}" -name "*.exe" -delete 2>/dev/null || true\n'
-                f'chmod +x "{target_dir}/Vitarg" 2>/dev/null || true\n'
-                f'chmod -R +x "{target_dir}/tools" 2>/dev/null || true\n'
-                f'rm -rf "{staging_dir}" "{dl_p}"\n'
+                "#!/bin/sh\n"
+                f"PID={pid}\n"
+                "i=0\n"
+                'while kill -0 "$PID" 2>/dev/null && [ "$i" -lt 40 ]; do\n'
+                "    sleep 0.25\n"
+                "    i=$((i + 1))\n"
+                "done\n"
+                f"cp -af --remove-destination {q_src}/. {q_tgt}/ 2>/dev/null || cp -rf {q_src}/. {q_tgt}/ 2>/dev/null || true\n"
+                f"find {q_tgt} -type f \\( -name '*.exe' -o -name '*.bat' -o -name '*.dll' \\) -delete 2>/dev/null || true\n"
+                f"chmod +x {q_tgt}/Vitarg {q_tgt}/install.sh {q_tgt}/uninstall.sh 2>/dev/null || true\n"
+                f"chmod +x {q_tgt}/tools/ffmpeg {q_tgt}/tools/ffprobe {q_tgt}/tools/pandoc 2>/dev/null || true\n"
                 f"nohup {exe_cmd} >/dev/null 2>&1 &\n"
+                f"rm -rf {q_stg} {q_dl}\n"
             )
-            sh_path.write_text(sh_content, encoding="utf-8")
-            sh_path.chmod(0o755)
-            subprocess.Popen(["/bin/bash", str(sh_path)], start_new_session=True)
+            sh_path.write_text(sh_content, encoding="utf-8", newline="\n")
+            sh_path.chmod(0o700)
+            subprocess.Popen(["/bin/sh", str(sh_path)], start_new_session=True, env=engine.clean_subprocess_env())
             from PySide6.QtWidgets import QApplication
             QApplication.instance().quit()
         except Exception as e:
@@ -554,7 +616,9 @@ class UpdateDialog(Panel):
                 self.btn_update.clicked.disconnect()
             except Exception:
                 pass
-            self.btn_update.clicked.connect(lambda: subprocess.Popen(["xdg-open", str(dl_p.parent)]))
+            self.btn_update.clicked.connect(
+                lambda: subprocess.Popen(["xdg-open", str(dl_p.parent)], env=engine.clean_subprocess_env())
+            )
 
     def _apply_update_and_exit(self, downloaded_path: str):
         dl_p = Path(downloaded_path)
@@ -566,7 +630,7 @@ class UpdateDialog(Panel):
                 with zipfile.ZipFile(dl_p, "r") as zf:
                     zf.extractall(staging_dir)
 
-                target_dir = engine.app_dir()
+                target_dir = _install_root()
                 target_exe = target_dir / "Vitarg.exe"
                 bat_path = Path(tempfile.gettempdir()) / "vitarg_apply_delta.bat"
 

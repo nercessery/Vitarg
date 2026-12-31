@@ -1,6 +1,6 @@
 """Tray application: wires the drag monitor, wheel, dialogs and background jobs together."""
 from __future__ import annotations
-import json, os, sys, tempfile, threading
+import inspect, json, os, sys, tempfile, threading, uuid
 from pathlib import Path
 from typing import Optional
 
@@ -38,31 +38,127 @@ def make_icon() -> QIcon:
 
 
 class DropTargetWidget(QWidget):
-    """Floating desktop widget allowing native drag-and-drop on Windows & Linux."""
+    """Floating desktop widget allowing native drag-and-drop on Windows & Linux.
+    Supports persistent position and optional magnetic edge-docked sliver mode.
+    """
+    FULL_SIZE = 72
+    SLIVER_W = 12
+
     def __init__(self, ctl: Controller):
         super().__init__(None, Qt.WindowStaysOnTopHint | Qt.FramelessWindowHint | Qt.Tool)
         self.ctl = ctl
         self.hover = False
+        self._expanded = True
+        self._dock_side = "right"
         self._drag_pos = None
         self._press_global = None
         self._moved_during_drag = False
+        self._tuck_timer = QTimer(self)
+        self._tuck_timer.setSingleShot(True)
+        self._tuck_timer.setInterval(260)
+        self._tuck_timer.timeout.connect(self._apply_dock_state)
         self.setAcceptDrops(True)
-        self.resize(72, 72)
+        self.resize(self.FULL_SIZE, self.FULL_SIZE)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setToolTip(
             "Vitarg Drop Target\n"
-            "• Drag & drop files here to open the Wheel (hold Alt for Tools)\n"
-            "• Click center of the Wheel to switch Convert ↔ Tools\n"
+            "• Drag & drop files or folders here to open the Wheel (hold Alt for Tools)\n"
+            "• Click center of the Wheel to cycle Convert ↔ Tools ↔ Recipes\n"
             "• Double-click to select files · Right-click for menu"
         )
-        scr = QGuiApplication.primaryScreen()
-        if scr:
-            geom = scr.availableGeometry()
+        self._restore_position()
+        self.apply_dock_preference()
+
+    def _screen_geom(self):
+        scr = QGuiApplication.screenAt(self.frameGeometry().center()) or QGuiApplication.primaryScreen()
+        return scr.availableGeometry() if scr else None
+
+    def _restore_position(self):
+        geom = self._screen_geom()
+        saved = getattr(self.ctl.s, "drop_target_pos", None)
+        if isinstance(saved, (list, tuple)) and len(saved) == 2:
+            try:
+                x, y = int(saved[0]), int(saved[1])
+                if geom:
+                    x = min(max(x, geom.left()), geom.right() - self.FULL_SIZE)
+                    y = min(max(y, geom.top()), geom.bottom() - self.FULL_SIZE)
+                self.move(x, y)
+                return
+            except (TypeError, ValueError):
+                pass
+        if geom:
             self.move(geom.right() - 88, geom.bottom() - 96)
+
+    def _save_position(self):
+        if hasattr(self.ctl.s, "drop_target_pos"):
+            self.ctl.s.drop_target_pos = [int(self.x()), int(self.y())]
+            try:
+                self.ctl.s.save()
+            except OSError:
+                pass
+
+    def _is_docked(self) -> bool:
+        return bool(getattr(self.ctl.s, "drop_target_docked", False))
+
+    def _snap_to_nearest_edge(self):
+        geom = self._screen_geom()
+        if not geom:
+            return
+        cx = self.x() + self.width() // 2
+        self._dock_side = "left" if (cx - geom.left()) < (geom.right() - cx) else "right"
+        y = min(max(self.y(), geom.top()), geom.bottom() - self.FULL_SIZE)
+        w = self.FULL_SIZE if self._expanded else self.SLIVER_W
+        x = geom.left() if self._dock_side == "left" else (geom.right() - w + 1)
+        self.setGeometry(x, y, w, self.FULL_SIZE)
+
+    def apply_dock_preference(self):
+        if self._is_docked():
+            self._expanded = self.hover or self.underMouse()
+            self._snap_to_nearest_edge()
+        else:
+            self._tuck_timer.stop()
+            self._expanded = True
+            geom = self._screen_geom()
+            x, y = self.x(), self.y()
+            if geom:
+                x = min(max(x, geom.left()), geom.right() - self.FULL_SIZE)
+                y = min(max(y, geom.top()), geom.bottom() - self.FULL_SIZE)
+            self.setGeometry(x, y, self.FULL_SIZE, self.FULL_SIZE)
+        self.update()
+
+    def _apply_dock_state(self):
+        if not self._is_docked() or self._drag_pos is not None:
+            return
+        if not self.hover and not self.underMouse():
+            self._expanded = False
+            self._snap_to_nearest_edge()
+            self.update()
+
+    def _expand_if_docked(self):
+        self._tuck_timer.stop()
+        if self._is_docked() and not self._expanded:
+            self._expanded = True
+            self._snap_to_nearest_edge()
+            self.update()
+
+    def enterEvent(self, e):
+        self._expand_if_docked()
+        super().enterEvent(e)
+
+    def leaveEvent(self, e):
+        if self._is_docked() and not self.hover and self._drag_pos is None:
+            self._tuck_timer.start()
+        super().leaveEvent(e)
 
     def paintEvent(self, e):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
+        if self._is_docked() and not self._expanded:
+            bg = QColor(124, 58, 237, 230)
+            p.setBrush(bg)
+            p.setPen(QPen(QColor(255, 255, 255, 190), 1.0))
+            p.drawRoundedRect(self.rect().adjusted(1, 2, -1, -2), 5, 5)
+            return
         bg = QColor(40, 40, 50, 240) if self.hover else QColor(76, 29, 149, 210)
         border = QColor(138, 43, 226, 255) if self.hover else QColor(138, 43, 226, 200)
         p.setBrush(bg)
@@ -78,6 +174,7 @@ class DropTargetWidget(QWidget):
     def dragEnterEvent(self, e):
         if e.mimeData().hasUrls():
             self.hover = True
+            self._expand_if_docked()
             self.update()
             e.acceptProposedAction()
 
@@ -88,13 +185,17 @@ class DropTargetWidget(QWidget):
     def dragLeaveEvent(self, e):
         self.hover = False
         self.update()
+        if self._is_docked():
+            self._tuck_timer.start()
         e.accept()
 
     def dropEvent(self, e):
         self.hover = False
         self.update()
+        if self._is_docked():
+            self._tuck_timer.start()
         urls = e.mimeData().urls()
-        paths = [u.toLocalFile() for u in urls if u.isLocalFile() and os.path.isfile(u.toLocalFile())]
+        paths = [u.toLocalFile() for u in urls if u.isLocalFile() and os.path.exists(u.toLocalFile())]
         if paths:
             mods = e.modifiers()
             uni = keys.universe_for(self.ctl.s.conv_trigger, self.ctl.s.tools_trigger)
@@ -105,8 +206,18 @@ class DropTargetWidget(QWidget):
             QTimer.singleShot(0, lambda p=paths, k=kind: self.ctl.present_files(p, kind=k))
         e.acceptProposedAction()
 
+    def _toggle_dock_from_menu(self, checked: bool):
+        if hasattr(self.ctl.s, "drop_target_docked"):
+            self.ctl.s.drop_target_docked = checked
+            try:
+                self.ctl.s.save()
+            except OSError:
+                pass
+        self.apply_dock_preference()
+
     def mousePressEvent(self, e):
         if e.button() == Qt.LeftButton:
+            self._expand_if_docked()
             gp = e.globalPosition().toPoint()
             self._press_global = gp
             self._drag_pos = gp - self.frameGeometry().topLeft()
@@ -118,6 +229,10 @@ class DropTargetWidget(QWidget):
             menu.addAction("🛠️ Open Tools for Files…", lambda: self.ctl.select_files_dialog(kind="tools"))
             menu.addAction("📋 Convert Clipboard Image…", self.ctl.convert_clipboard_action)
             menu.addSeparator()
+            act_dock = menu.addAction("📌 Dock to Screen Edge")
+            act_dock.setCheckable(True)
+            act_dock.setChecked(self._is_docked())
+            act_dock.toggled.connect(self._toggle_dock_from_menu)
             menu.addAction("Settings…", self.ctl.open_settings)
             menu.addAction("Hide Drop Target", lambda: self.ctl.act_drop.setChecked(False))
             menu.exec(e.globalPosition().toPoint())
@@ -132,9 +247,16 @@ class DropTargetWidget(QWidget):
             e.accept()
 
     def mouseReleaseEvent(self, e):
+        moved = self._moved_during_drag
         self._drag_pos = None
         self._press_global = None
         self._moved_during_drag = False
+        if moved:
+            if self._is_docked():
+                self._snap_to_nearest_edge()
+            self._save_position()
+            if self._is_docked():
+                self._tuck_timer.start()
 
     def mouseDoubleClickEvent(self, e):
         if e.button() == Qt.LeftButton:
@@ -195,6 +317,13 @@ class Controller:
             self.drop_target.show()
             self.act_drop.setChecked(True)
 
+        self._ipc_pending_files: list[str] = []
+        self._ipc_pending_kind: str = "conv"
+        self._ipc_coalesce_timer = QTimer(self.app)
+        self._ipc_coalesce_timer.setSingleShot(True)
+        self._ipc_coalesce_timer.setInterval(200)
+        self._ipc_coalesce_timer.timeout.connect(self._flush_ipc_open)
+
         self.ipc_server = QLocalServer(self.app)
         self.ipc_server.newConnection.connect(self._on_ipc_connection)
         server_name = f"vitarg-ipc-{os.getenv('USER') or os.getenv('USERNAME') or 'default'}"
@@ -207,29 +336,49 @@ class Controller:
         if settings.auto_update:
             QTimer.singleShot(4000, lambda: self.check_for_updates(interactive=False))
 
+    def _enqueue_ipc_open(self, files: list[str], kind: str = "conv"):
+        seen = set(self._ipc_pending_files)
+        for f in files:
+            if f not in seen:
+                self._ipc_pending_files.append(f)
+                seen.add(f)
+        self._ipc_pending_kind = kind
+        self._ipc_coalesce_timer.start(200)
+
+    def _flush_ipc_open(self):
+        if not self._ipc_pending_files:
+            return
+        files = list(self._ipc_pending_files)
+        kind = self._ipc_pending_kind
+        self._ipc_pending_files.clear()
+        self.present_files(files, kind=kind)
+
     def _on_ipc_connection(self):
-        sock = self.ipc_server.nextPendingConnection()
-        if not sock:
-            return
-        if not sock.waitForReadyRead(500):
-            sock.disconnectFromServer()
-            return
-        data = sock.readAll().data().decode("utf-8", errors="ignore")
-        sock.disconnectFromServer()
-        try:
-            payload = json.loads(data)
-            action = payload.get("action")
-            kind = payload.get("kind", "conv")
-            if action == "open":
-                files = payload.get("files", [])
-                if files:
-                    self.present_files(files, kind=kind)
-            elif action == "select":
-                self.select_files_dialog(payload.get("initial_dir"), kind=kind)
-            elif action == "activate":
-                self.open_settings()
-        except Exception:
-            pass
+        while self.ipc_server.hasPendingConnections():
+            sock = self.ipc_server.nextPendingConnection()
+            if not sock:
+                continue
+            try:
+                if not sock.waitForReadyRead(500):
+                    sock.disconnectFromServer()
+                    continue
+                data = sock.readAll().data().decode("utf-8", errors="ignore")
+                sock.disconnectFromServer()
+                payload = json.loads(data)
+                action = payload.get("action")
+                kind = payload.get("kind", "conv")
+                if action == "open":
+                    files = payload.get("files", [])
+                    if files:
+                        self._enqueue_ipc_open(files, kind=kind)
+                elif action == "select":
+                    self.select_files_dialog(payload.get("initial_dir"), kind=kind)
+                elif action == "activate":
+                    self.open_settings()
+            except Exception:
+                pass
+            finally:
+                sock.deleteLater()
 
     def _toggle_drop_target(self, on: bool):
         if on:
@@ -260,7 +409,7 @@ class Controller:
         return pos.x(), pos.y()
 
     def present_files(self, paths: list[str], kind: str = "conv"):
-        valid = [str(Path(p)) for p in paths if os.path.isfile(p)]
+        valid = [str(Path(p)) for p in paths if os.path.exists(p)]
         if not valid:
             return
         gx, gy = self._get_invocation_pos()
@@ -279,6 +428,8 @@ class Controller:
         theme.apply_appearance(self.s.appearance())
         self.info.setText(f"Convert: {label(self.s.conv_trigger)}  ·  Tools: {label(self.s.tools_trigger)}")
         self.act_enabled.blockSignals(True); self.act_enabled.setChecked(self.s.enabled); self.act_enabled.blockSignals(False)
+        if hasattr(self, "drop_target") and self.drop_target:
+            self.drop_target.apply_dock_preference()
 
     def _toggle(self, on):
         self.s.enabled = on
@@ -296,19 +447,33 @@ class Controller:
         self.monitor.stop()
         self.wheel.dismiss()
         self.drop_target.hide()
+        for win in list(self.jobs):
+            try:
+                win.close_and_release()
+            except Exception:
+                pass
+        upd = getattr(self, "_upd_thread", None)
+        if upd is not None and upd.isRunning():
+            upd.wait(1000)
         self.tray.hide()
         self.app.quit()
 
     def check_for_updates(self, interactive: bool = True):
+        upd = getattr(self, "_upd_thread", None)
+        if upd is not None and upd.isRunning():
+            return
         self._upd_thread = UpdateCheckThread(__version__, self.app)
         self._upd_thread.finished_check.connect(lambda rel, err: self._on_update_result(rel, interactive, err))
+        self._upd_thread.finished.connect(self._upd_thread.deleteLater)
         self._upd_thread.start()
 
     def _on_update_result(self, rel: Optional[dict], interactive: bool, status_msg: str = ""):
+        self._upd_thread = None
         if rel:
             dlg = UpdateDialog(rel, __version__)
             dlg.show(); dlg.raise_(); dlg.activateWindow()
             dlg.exec()
+            dlg.deleteLater()
         elif interactive:
             msg = status_msg or f"You are running the latest version of Vitarg (v{__version__})."
             QMessageBox.information(None, "Vitarg", msg)
@@ -336,99 +501,159 @@ class Controller:
             return
         dlg = ClipboardConvertDialog(qimg, self.s)
         dlg.show(); dlg.raise_(); dlg.activateWindow()
-        if dlg.exec() and dlg.saved_path:
+        accepted = dlg.exec()
+        saved_path = dlg.saved_path
+        dlg.deleteLater()
+        if accepted and saved_path:
             import subprocess
             try:
                 if sys.platform == "win32":
-                    subprocess.Popen(f'explorer /select,"{dlg.saved_path}"')
+                    subprocess.Popen(["explorer", "/select,", os.path.normpath(saved_path)])
                 elif sys.platform == "darwin":
-                    subprocess.Popen(["open", str(Path(dlg.saved_path).parent)])
+                    subprocess.Popen(["open", str(Path(saved_path).parent)])
                 else:
-                    subprocess.Popen(["xdg-open", str(Path(dlg.saved_path).parent)])
+                    subprocess.Popen(["xdg-open", str(Path(saved_path).parent)], env=engine.clean_subprocess_env())
             except Exception:
                 pass
 
     # -------------------------------------------------------------
+    @staticmethod
+    def _supports_kw(fn, kw: str) -> bool:
+        try:
+            sig = inspect.signature(fn)
+            return kw in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            return False
+
     def on_choice(self, kind: str, ident: str, paths: list):
-        paths = [str(Path(p)) for p in paths if os.path.isfile(p)]
+        paths = [str(Path(p)) for p in paths if os.path.exists(p)]
         if not paths:
             return
         custom_name = ""
+        job_id = uuid.uuid4().hex[:10]
 
         if kind == "conv":
-            src_fmt = "/".join(sorted({engine.fmt_of(p).upper() for p in paths}))
+            src_labels = sorted({("FOLDER" if os.path.isdir(p) else (engine.fmt_of(p).upper() or "FILE")) for p in paths})
+            src_fmt = "/".join(src_labels[:3]) + ("…" if len(src_labels) > 3 else "")
             title = f"Converting {src_fmt} → {ident.upper()}"
 
-            if ident == "pdf" and len(paths) > 1:
+            if ident == "pdf" and len(paths) > 1 and all(os.path.isfile(p) for p in paths):
                 dlg = PdfOrganizerDialog(paths)
                 dlg.show(); dlg.raise_(); dlg.activateWindow()
-                if not dlg.exec():
+                ok = dlg.exec()
+                if ok:
+                    paths = dlg.ordered_paths()
+                    custom_name = dlg.output_name()
+                dlg.deleteLater()
+                if not ok or not paths:
                     return
-                paths = dlg.ordered_paths()
-                if not paths:
-                    return
-                custom_name = dlg.output_name()
                 is_all_pdf = all(engine.fmt_of(p) == "pdf" for p in paths)
                 tool_to_run = "merge_pdf" if is_all_pdf else "create_pdf"
-                fn = lambda prog, cancel: tools.run_tool(tool_to_run, paths, {"custom_name": custom_name}, self.s, prog, cancel)
+                if self._supports_kw(tools.run_tool, "job_id"):
+                    fn = lambda prog, cancel: tools.run_tool(tool_to_run, paths, {"custom_name": custom_name}, self.s, prog, cancel, job_id=job_id)
+                else:
+                    fn = lambda prog, cancel: tools.run_tool(tool_to_run, paths, {"custom_name": custom_name}, self.s, prog, cancel)
                 target_or_tool = "pdf"
             else:
                 params = {}
                 if getattr(self.s, "prompt_rename", True):
                     dlg = ActionConfirmDialog(f"{src_fmt} → {ident.upper()}", paths, ident, is_conv=True, settings=self.s)
                     dlg.show(); dlg.raise_(); dlg.activateWindow()
-                    if not dlg.exec():
+                    ok = dlg.exec()
+                    if ok:
+                        params = dlg.values() if hasattr(dlg, "values") else {}
+                        custom_name = params.get("custom_name", "") or dlg.output_name()
+                    dlg.deleteLater()
+                    if not ok:
                         return
-                    params = dlg.values() if hasattr(dlg, "values") else {}
-                    custom_name = params.get("custom_name", "") or dlg.output_name()
 
-                fn = lambda prog, cancel: engine.convert_batch(paths, ident, self.s, prog, cancel, custom_name=custom_name, params=params)
+                if self._supports_kw(engine.convert_batch, "job_id"):
+                    fn = lambda prog, cancel: engine.convert_batch(paths, ident, self.s, prog, cancel, custom_name=custom_name, params=params, job_id=job_id)
+                else:
+                    fn = lambda prog, cancel: engine.convert_batch(paths, ident, self.s, prog, cancel, custom_name=custom_name, params=params)
                 target_or_tool = ident
+        elif kind == "recipes":
+            from . import recipes
+            rec = next((r for r in recipes.all_recipes(self.s) if r.get("id") == ident), None)
+            rec_name = rec["name"] if rec else ident.replace("_", " ").title()
+            if getattr(self.s, "prompt_rename", True):
+                dlg = ActionConfirmDialog(f"Recipe: {rec_name}", paths, ident, is_conv=False, settings=self.s)
+                dlg.show(); dlg.raise_(); dlg.activateWindow()
+                ok = dlg.exec()
+                if ok:
+                    custom_name = dlg.output_name()
+                dlg.deleteLater()
+                if not ok:
+                    return
+            title = f"Recipe: {rec_name}"
+            def _run_rec(prog, cancel):
+                res = recipes.run_recipe(ident, paths, self.s, prog, cancel, custom_name=custom_name, job_id=job_id)
+                if isinstance(res, tuple) and len(res) == 2:
+                    return res
+                return (list(res or []), [])
+            fn = _run_rec
+            target_or_tool = ident
         else:
             tool = tools.BY_ID[ident]
             if tool.custom == "inspect":
                 dlg = InspectorDialog(paths[0])
                 dlg.show(); dlg.raise_(); dlg.activateWindow()
                 dlg.exec()
+                dlg.deleteLater()
                 return
             params = {}
             if tool.custom == "crop":
                 dlg = CropDialog(paths[0])
                 dlg.show(); dlg.raise_(); dlg.activateWindow()
-                if not dlg.exec():
+                ok = dlg.exec()
+                if ok:
+                    params["box"] = dlg.box()
+                dlg.deleteLater()
+                if not ok:
                     return
-                params["box"] = dlg.box()
             elif tool.custom == "pdf_organizer":
                 dlg = PdfOrganizerDialog(paths)
                 dlg.show(); dlg.raise_(); dlg.activateWindow()
-                if not dlg.exec():
+                ok = dlg.exec()
+                if ok:
+                    paths = dlg.ordered_paths()
+                    custom_name = dlg.output_name()
+                dlg.deleteLater()
+                if not ok or not paths:
                     return
-                paths = dlg.ordered_paths()
-                if not paths:
-                    return
-                custom_name = dlg.output_name()
                 params["custom_name"] = custom_name
             elif tool.form:
                 dlg = FormDialog(tool, self.s, preview_paths=paths)
                 dlg.show(); dlg.raise_(); dlg.activateWindow()
-                if not dlg.exec():
+                ok = dlg.exec()
+                if ok:
+                    params = dlg.values()
+                    custom_name = params.get("custom_name", "")
+                dlg.deleteLater()
+                if not ok:
                     return
-                params = dlg.values()
-                custom_name = params.get("custom_name", "")
             else:
                 if getattr(self.s, "prompt_rename", True):
                     dlg = ActionConfirmDialog(tool.label.title(), paths, ident, is_conv=False)
                     dlg.show(); dlg.raise_(); dlg.activateWindow()
-                    if not dlg.exec():
+                    ok = dlg.exec()
+                    if ok:
+                        custom_name = dlg.output_name()
+                        params["custom_name"] = custom_name
+                    dlg.deleteLater()
+                    if not ok:
                         return
-                    custom_name = dlg.output_name()
-                    params["custom_name"] = custom_name
 
             title = tool.label.title()
-            fn = lambda prog, cancel: tools.run_tool(ident, paths, params, self.s, prog, cancel)
+            if self._supports_kw(tools.run_tool, "job_id"):
+                fn = lambda prog, cancel: tools.run_tool(ident, paths, params, self.s, prog, cancel, job_id=job_id)
+            else:
+                fn = lambda prog, cancel: tools.run_tool(ident, paths, params, self.s, prog, cancel)
             target_or_tool = ident
-        sub = Path(paths[0]).name if len(paths) == 1 else f"{len(paths)} files"
-        win = JobWindow(title, sub, fn, sources=paths, target_or_tool=target_or_tool, custom_name=custom_name)
+        sub = Path(paths[0]).name if len(paths) == 1 else f"{len(paths)} items"
+        win = JobWindow(title, sub, fn, sources=paths, target_or_tool=target_or_tool, custom_name=custom_name, job_id=job_id)
         self.jobs.add(win)
         win.job_done.connect(lambda w: (self.jobs.discard(w), w.deleteLater()))
         win.start()
@@ -469,10 +694,11 @@ def main():
         if arg.startswith("-"):
             continue
         p = os.path.abspath(arg)
-        if os.path.isfile(p):
+        if select_mode:
+            if os.path.isdir(p) and initial_dir is None:
+                initial_dir = p
+        elif os.path.exists(p):
             cli_files.append(p)
-        elif os.path.isdir(p) and initial_dir is None:
-            initial_dir = p
 
     server_name = f"vitarg-ipc-{os.getenv('USER') or os.getenv('USERNAME') or 'default'}"
     app = QApplication(sys.argv)
@@ -494,7 +720,8 @@ def main():
         sock.disconnectFromServer()
         return 0
 
-    lock_name = "vitarg-win.lock" if sys.platform == "win32" else "vitarg.lock"
+    user_tag = os.getenv("USER") or os.getenv("USERNAME") or (str(os.getuid()) if hasattr(os, "getuid") else "default")
+    lock_name = "vitarg-win.lock" if sys.platform == "win32" else f"vitarg-{user_tag}.lock"
     lock = QLockFile(os.path.join(tempfile.gettempdir(), lock_name))
     lock.setStaleLockTime(30000)  # 30s stale lock recovery to prevent permanent lockout after crash
     if not lock.tryLock(100):

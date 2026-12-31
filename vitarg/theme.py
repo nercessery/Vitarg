@@ -13,6 +13,7 @@ TINT = QColor("#12111A")        # soft obsidian black glass tint
 HIGHLIGHT = QColor("#7C3AED")   # hovered wheel petal (deep purple)
 TEXT = QColor("#F5F5F7")
 RADIUS = 28
+_THEME_REV = 0
 
 
 class _Bus(QObject):
@@ -24,19 +25,21 @@ bus = _Bus()
 
 def apply_appearance(d: dict) -> None:
     """Apply an appearance dict (see Settings.appearance()) to the whole UI immediately, no save needed."""
-    global OPACITY, TINT, HIGHLIGHT, TEXT, RADIUS
+    global OPACITY, TINT, HIGHLIGHT, TEXT, RADIUS, _THEME_REV
     OPACITY = max(0.0, min(1.0, d.get("opacity", 70) / 100.0))
     for name, key in (("TINT", "tint"), ("HIGHLIGHT", "highlight"), ("TEXT", "text_color")):
         c = QColor(d.get(key, ""))
         if c.isValid():
             globals()[name] = c
     RADIUS = int(d.get("radius", 28))
+    _THEME_REV += 1
     bus.changed.emit()
 
 
 def tint(a: int = 255, shade: int = 100) -> QColor:
     """Glass tint with its alpha scaled by the glass opacity; shade >100 lightens, <100 darkens."""
-    c = TINT.lighter(shade) if shade > 100 else TINT.darker(int(10000 / shade)) if shade < 100 else QColor(TINT)
+    s = max(1, int(shade))
+    c = TINT.lighter(s) if s > 100 else TINT.darker(int(10000 / s)) if s < 100 else QColor(TINT)
     c.setAlpha(alpha(a))
     return c
 
@@ -72,7 +75,7 @@ def style() -> str:
     btn_border = "rgba(255,255,255,45)" if dark else w(120)
     btn_hover = "rgba(255,255,255,46)" if dark else w(170)
     return f"""
-QLabel {{ color: {t}; font-family: 'Segoe UI Variable Display','Segoe UI'; font-size: 14px; }}
+QLabel {{ color: {t}; font-family: 'Segoe UI Variable Display','Segoe UI','Inter','Ubuntu','Cantarell','Noto Sans',sans-serif; font-size: 14px; }}
 QLabel#title {{ font-size: 19px; font-weight: 600; color: {t}; }}
 QLabel#hint {{ color: rgba({r},{g},{bl},170); font-size: 12px; }}
 QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox {{
@@ -91,7 +94,7 @@ QTabBar::tab {{ background: {btn_bg}; color: {t}; padding: 7px 16px; border-radi
 QTabBar::tab:selected {{ background: {tab_sel_bg}; color: {tab_sel_fg}; }}
 QGroupBox {{ border: 1px solid {w(140)}; border-radius: 12px; margin-top: 14px; padding: 12px 10px 8px 10px; color: {t}; font-weight: 600; }}
 QGroupBox::title {{ subcontrol-origin: margin; left: 12px; padding: 0 4px; }}
-QTextEdit {{ background: {input_bg}; border: 1px solid {input_border}; border-radius: 8px; color: {t}; font-family: Consolas; font-size: 12px; }}
+QTextEdit {{ background: {input_bg}; border: 1px solid {input_border}; border-radius: 8px; color: {t}; font-family: 'Consolas','JetBrains Mono','DejaVu Sans Mono',monospace; font-size: 12px; }}
 QSlider::groove:horizontal {{ height: 6px; background: {w(110)}; border-radius: 3px; }}
 QSlider::handle:horizontal {{ background: {slider_knob}; width: 18px; margin: -6px 0; border-radius: 9px; border: 1px solid rgba(0,0,0,50); }}
 """
@@ -153,13 +156,15 @@ class Panel(QDialog):
         self.body.setSpacing(12)
         root.addLayout(self.body)
 
-        bus.changed.connect(self._on_theme)
+        self._theme_connected = False
+        self._theme_rev = _THEME_REV
 
     def _restyle_close(self):
         self._close_btn.setStyleSheet("QPushButton{background:rgba(255,255,255,110);border-radius:17px;padding:0;font-size:15px;"
                                       f"color:{TEXT.name()};}}QPushButton:hover{{background:rgba(255,255,255,190);}}")
 
     def _on_theme(self):
+        self._theme_rev = _THEME_REV
         self.setStyleSheet(style())
         self._restyle_close()
         if self.isVisible():
@@ -172,7 +177,22 @@ class Panel(QDialog):
 
     def showEvent(self, e):
         super().showEvent(e)
-        glass.apply(self, "round", RADIUS)
+        if not self._theme_connected:
+            bus.changed.connect(self._on_theme)
+            self._theme_connected = True
+        if self._theme_rev != _THEME_REV:
+            self._on_theme()
+        else:
+            glass.apply(self, "round", RADIUS)
+
+    def hideEvent(self, e):
+        if self._theme_connected:
+            try:
+                bus.changed.disconnect(self._on_theme)
+            except (RuntimeError, TypeError):
+                pass
+            self._theme_connected = False
+        super().hideEvent(e)
 
     def resizeEvent(self, e):
         super().resizeEvent(e)

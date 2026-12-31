@@ -1,6 +1,6 @@
 """File tools for the second ('tools') wheel. Every tool does real work and never modifies the source."""
 from __future__ import annotations
-import math, shutil, threading
+import math, os, shutil, threading
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -77,26 +77,42 @@ TOOLS = [
         {"key": "spacing", "label": "Spacing (px)", "kind": INT, "min": 0, "max": 100, "default": 16},
         {"key": "bg", "label": "Background", "kind": COLOR, "default": "#FFFFFF"}]),
     Tool("join", "JOIN VIDEOS", ("video",), multi=True),
+    Tool("pack_zip", "ARCHIVE ZIP", ("folder",), batch_ok=True),
     Tool("inspect", "INSPECTOR", ("image", "audio", "video", "pdf", "archive", "document", "doc"), batch_ok=False, custom="inspect"),
 ]
 BY_ID = {t.id: t for t in TOOLS}
 
 
 def tools_for(paths) -> list[Tool]:
-    fams = {family(fmt_of(p)) for p in paths}
-    if len(fams) != 1 or "" in fams:
+    plist = [Path(p) for p in paths]
+    if not plist:
         return []
-    fam = next(iter(fams))
-    n = len(paths)
-    out = []
-    for t in TOOLS:
-        if fam not in t.families:
-            continue
-        if t.multi and n < 2:
-            continue
-        if not t.multi and n > 1 and not t.batch_ok:
-            continue
-        out.append(t)
+    has_dir = any(p.is_dir() for p in plist)
+    fams = {family(fmt_of(p)) for p in plist if not p.is_dir()}
+    n = len(plist)
+
+    # Normal homogeneous file selection
+    if not has_dir and len(fams) == 1 and "" not in fams:
+        fam = next(iter(fams))
+        out = []
+        for t in TOOLS:
+            if fam not in t.families:
+                continue
+            if t.multi and n < 2:
+                continue
+            if not t.multi and n > 1 and not t.batch_ok:
+                continue
+            out.append(t)
+        return out
+
+    # Folder drops or mixed-family drops: offer universal tools
+    out: list[Tool] = []
+    if has_dir or n > 1:
+        out.append(BY_ID["pack_zip"])
+    if not has_dir and any(f in ("image", "audio", "video", "pdf") for f in fams):
+        out.append(BY_ID["metadata"])
+    if n == 1 and not has_dir:
+        out.append(BY_ID["inspect"])
     return out
 
 
@@ -107,8 +123,15 @@ def _out(ws: Workspace, src: Path, suffix: str, ext: Optional[str] = None) -> Pa
 
 
 def _hex(c: str):
-    c = c.lstrip("#")
-    return tuple(int(c[i:i + 2], 16) for i in (0, 2, 4))
+    c = (c or "#FFFFFF").strip().lstrip("#")
+    if len(c) == 3:
+        c = "".join(ch * 2 for ch in c)
+    if len(c) != 6:
+        raise ConversionError(f"Invalid hex color: #{c}")
+    try:
+        return tuple(int(c[i:i + 2], 16) for i in (0, 2, 4))
+    except ValueError:
+        raise ConversionError(f"Invalid hex color: #{c}")
 
 
 def _single_frame(im, path):
@@ -121,14 +144,14 @@ def _single_frame(im, path):
 
 
 # ------------------------------------------------------------------ image
-def _save_same(im, out: Path, fmt: str, quality=92):
+def _save_same(im, out: Path, fmt: str, quality=92, webp_method: int = 4):
     from PIL import Image
     if fmt == "jpg":
         engine._flatten(im).save(out, "JPEG", quality=quality, optimize=True)
     elif fmt == "png":
         im.save(out, "PNG", optimize=True)
     elif fmt == "webp":
-        im.save(out, "WEBP", quality=quality, method=6)
+        im.save(out, "WEBP", quality=quality, method=webp_method)
     elif fmt == "tiff":
         im.save(out, "TIFF", compression="tiff_lzw")
     elif fmt == "bmp":
@@ -146,32 +169,38 @@ def compress_image(src: Path, ws: Workspace, p: dict, settings) -> Path:
     target = 0.5 if strong else 0.8                    # fraction of original size
     orig = src.stat().st_size
     raw = engine.load_image(src)
+    im = None
     try:
         _single_frame(raw, src)
         im = ImageOps.exif_transpose(raw)
         edge = p.get("max_edge", "Original")
+        resized = False
         if edge != "Original" and max(im.size) > int(edge):
             im.thumbnail((int(edge), int(edge)), Image.LANCZOS)
+            resized = True
         out = _out(ws, src, "Compressed")
         tmp = ws.path("_c." + fmt)
         if fmt in ("jpg", "webp"):
             for q in range(88, (29 if strong else 39), -6):
-                _save_same(im, tmp, fmt, q)
+                _save_same(im, tmp, fmt, q, webp_method=4)
                 if tmp.stat().st_size <= orig * target:
                     break
             if tmp.exists():
-                shutil.copyfile(tmp, out)
+                os.replace(tmp, out)
         elif fmt == "png":
             _save_same(im, out, "png")
             if out.stat().st_size > orig * target and strong and im.mode in ("RGB", "RGBA"):
                 q = im.quantize(256, method=Image.FASTOCTREE if im.mode == "RGBA" else Image.MEDIANCUT)
-                q.save(tmp, "PNG", optimize=True)
+                try:
+                    q.save(tmp, "PNG", optimize=True)
+                finally:
+                    q.close()
                 if tmp.stat().st_size < out.stat().st_size:
-                    shutil.copyfile(tmp, out)
+                    os.replace(tmp, out)
         else:
             _save_same(im, out, "tiff")
         tmp.unlink(missing_ok=True)
-        if out.stat().st_size >= orig:                      # never make it bigger
+        if not resized and out.stat().st_size >= orig:      # never make it bigger when not downscaling
             shutil.copyfile(src, out)
         return out
     finally:
@@ -179,7 +208,7 @@ def compress_image(src: Path, ws: Workspace, p: dict, settings) -> Path:
             raw.close()
         except Exception:
             pass
-        if "im" in locals() and im is not raw:
+        if im is not None and im is not raw:
             try:
                 im.close()
             except Exception:
@@ -190,23 +219,30 @@ def strip_image(src: Path, ws: Workspace) -> Path:
     from PIL import Image, ImageOps
     fmt = fmt_of(src)
     raw = engine.load_image(src)
+    im = None
+    clean = None
     try:
         _single_frame(raw, src)
         icc = raw.info.get("icc_profile")
         im = ImageOps.exif_transpose(raw)
         clean = Image.new(im.mode, im.size)
-        clean.putdata(list(im.getdata())) if im.mode != "P" else clean.paste(im)
+        clean.paste(im)
         if im.mode == "P":
-            clean.putpalette(im.getpalette())
+            pal = im.getpalette()
+            if pal is not None:
+                clean.putpalette(pal)
         out = _out(ws, src, "No Metadata")
+        kw = {"icc_profile": icc} if icc else {}
         if fmt == "jpg":
-            clean.save(out, "JPEG", quality=95, optimize=True, icc_profile=icc)
+            engine._flatten(clean).save(out, "JPEG", quality=95, optimize=True, **kw)
         elif fmt == "png":
-            clean.save(out, "PNG", optimize=True, icc_profile=icc)
+            if im.mode == "P" and "transparency" in im.info:
+                kw["transparency"] = im.info["transparency"]
+            clean.save(out, "PNG", optimize=True, **kw)
         elif fmt == "webp":
-            clean.save(out, "WEBP", lossless=True, icc_profile=icc)
+            clean.save(out, "WEBP", lossless=True, **kw)
         elif fmt == "tiff":
-            clean.save(out, "TIFF", compression="tiff_lzw", icc_profile=icc)
+            clean.save(out, "TIFF", compression="tiff_lzw", **kw)
         else:
             raise ConversionError(f"Metadata removal supports JPG, PNG, WebP and TIFF, not .{fmt}.")
         return out
@@ -215,12 +251,12 @@ def strip_image(src: Path, ws: Workspace) -> Path:
             raw.close()
         except Exception:
             pass
-        if "im" in locals() and im is not raw:
+        if im is not None and im is not raw:
             try:
                 im.close()
             except Exception:
                 pass
-        if "clean" in locals():
+        if clean is not None:
             try:
                 clean.close()
             except Exception:
@@ -230,6 +266,8 @@ def strip_image(src: Path, ws: Workspace) -> Path:
 def crop_image(src: Path, ws: Workspace, box, settings) -> Path:
     from PIL import ImageOps
     raw = engine.load_image(src)
+    im = None
+    cropped = None
     try:
         _single_frame(raw, src)
         im = ImageOps.exif_transpose(raw)
@@ -237,14 +275,20 @@ def crop_image(src: Path, ws: Workspace, box, settings) -> Path:
         if r - l < 1 or b - t < 1 or l < 0 or t < 0 or r > im.width or b > im.height:
             raise ConversionError("Invalid crop rectangle.")
         out = _out(ws, src, "Cropped")
-        _save_same(im.crop((l, t, r, b)), out, fmt_of(src), settings.jpg_quality)
+        cropped = im.crop((l, t, r, b))
+        _save_same(cropped, out, fmt_of(src), settings.jpg_quality)
         return out
     finally:
+        if cropped is not None:
+            try:
+                cropped.close()
+            except Exception:
+                pass
         try:
             raw.close()
         except Exception:
             pass
-        if "im" in locals() and im is not raw:
+        if im is not None and im is not raw:
             try:
                 im.close()
             except Exception:
@@ -340,16 +384,28 @@ def build_collage(ims, p: dict, cell: int = 800):
 def collage(srcs, ws: Workspace, p: dict) -> Path:
     from PIL import ImageOps
     raws = []
+    ims = []
+    canvas = None
     try:
-        ims = []
         for s in srcs:
             raw = engine.load_image(s)
             raws.append(raw)
             ims.append(ImageOps.exif_transpose(raw).convert("RGBA"))
         out = ws.path("Photo Collage.png")
-        build_collage(ims, p, 800).save(out, "PNG", optimize=True)
+        canvas = build_collage(ims, p, 800)
+        canvas.save(out, "PNG", optimize=True)
         return out
     finally:
+        if canvas is not None:
+            try:
+                canvas.close()
+            except Exception:
+                pass
+        for im in ims:
+            try:
+                im.close()
+            except Exception:
+                pass
         for r in raws:
             try:
                 r.close()
@@ -362,8 +418,8 @@ def images_to_pdf(srcs, ws: Workspace) -> Path:
         raise ConversionError("No files selected to convert.")
     from PIL import ImageOps
     raws = []
+    ims = []
     try:
-        ims = []
         for s in srcs:
             raw = engine.load_image(s)
             raws.append(raw)
@@ -372,6 +428,11 @@ def images_to_pdf(srcs, ws: Workspace) -> Path:
         ims[0].save(out, "PDF", save_all=True, append_images=ims[1:], resolution=150.0)
         return out
     finally:
+        for im in ims:
+            try:
+                im.close()
+            except Exception:
+                pass
         for r in raws:
             try:
                 r.close()
@@ -384,7 +445,7 @@ def _opt(args, info, src, out, progress, cancel):
     run_ffmpeg(args, info["duration"], progress, cancel)
 
 
-def compress_media(src: Path, ws: Workspace, p: dict, progress, cancel) -> Path:
+def compress_media(src: Path, ws: Workspace, p: dict, progress, cancel, job_id: Optional[str] = None) -> Path:
     fmt, info = fmt_of(src), probe(src)
     strong = p.get("preset") == "Strong"
     out = _out(ws, src, "Compressed")
@@ -394,11 +455,11 @@ def compress_media(src: Path, ws: Workspace, p: dict, progress, cancel) -> Path:
                 "-crf", "30" if strong else "26", "-pix_fmt", "yuv420p", *vf,
                 "-x264-params", "rc-lookahead=20:sync-lookahead=4:mbtree=1", "-max_muxing_queue_size", "1024",
                 "-c:a", "aac", "-b:a", "128k"]
-        if fmt in ("mp4", "mov", "m4v"):
-            args += ["-movflags", "+faststart"]
         if fmt in ("avi", "webm", "wmv", "flv"):
             out = _out(ws, src, "Compressed", "mp4")
-        run_ffmpeg(args + [str(out)], info["duration"], progress, cancel)
+        if out.suffix.lower() in (".mp4", ".mov", ".m4v"):
+            args += ["-movflags", "+faststart"]
+        run_ffmpeg(args + [str(out)], info["duration"], progress, cancel, job_id=job_id)
     else:
         br = "96k" if strong else "128k"
         codec = {"mp3": ["-c:a", "libmp3lame", "-b:a", br], "m4a": ["-c:a", "aac", "-b:a", br],
@@ -406,41 +467,48 @@ def compress_media(src: Path, ws: Workspace, p: dict, progress, cancel) -> Path:
                  "flac": ["-c:a", "flac", "-compression_level", "12"]}.get(fmt)
         if not codec:
             raise ConversionError(f".{fmt} cannot be compressed in place. Convert it to FLAC, MP3 or M4A instead.")
-        run_ffmpeg(["-i", str(src), "-map", "0:a:0", "-vn", *codec, str(out)], info["duration"], progress, cancel)
+        run_ffmpeg(["-i", str(src), "-map", "0:a:0", "-vn", *codec, str(out)], info["duration"], progress, cancel, job_id=job_id)
     if out.stat().st_size >= src.stat().st_size and out.suffix == src.suffix:
         shutil.copyfile(src, out)
     return out
 
 
-def strip_media(src: Path, ws: Workspace, progress, cancel) -> Path:
+def strip_media(src: Path, ws: Workspace, progress, cancel, job_id: Optional[str] = None) -> Path:
     out = _out(ws, src, "No Metadata")
     info = probe(src)
     run_ffmpeg(["-i", str(src), "-map", "0", "-map_metadata", "-1", "-map_chapters", "-1", "-c", "copy",
                 "-fflags", "+bitexact", "-flags:a", "+bitexact", "-flags:v", "+bitexact", str(out)],
-               info["duration"], progress, cancel)
+               info["duration"], progress, cancel, job_id=job_id)
     return out
 
 
-def remove_audio(src: Path, ws: Workspace, progress, cancel) -> Path:
+def remove_audio(src: Path, ws: Workspace, progress, cancel, job_id: Optional[str] = None) -> Path:
+    info = probe(src)
+    if not info.get("video"):
+        raise ConversionError("The source has no video stream.")
     out = _out(ws, src, "No Audio")
-    run_ffmpeg(["-i", str(src), "-map", "0:v", "-an", "-c:v", "copy", str(out)], probe(src)["duration"], progress, cancel)
+    run_ffmpeg(["-i", str(src), "-map", "0:v", "-an", "-c:v", "copy", str(out)], info["duration"], progress, cancel, job_id=job_id)
     return out
 
 
-def normalize_audio(src: Path, ws: Workspace, progress, cancel) -> Path:
+def _audio_codec_for(fmt: str, abr: str = "192") -> Optional[list[str]]:
+    if fmt in engine.AUDIO_CODEC:
+        return [a.replace("{abr}", abr) for a in engine.AUDIO_CODEC[fmt]]
+    return None
+
+
+def normalize_audio(src: Path, ws: Workspace, progress, cancel, job_id: Optional[str] = None) -> Path:
     fmt = fmt_of(src)
-    codec = {"mp3": ["-c:a", "libmp3lame", "-q:a", "2"], "m4a": ["-c:a", "aac", "-b:a", "192k"],
-             "aac": ["-c:a", "aac", "-b:a", "192k", "-f", "adts"], "ogg": ["-c:a", "libvorbis", "-q:a", "5"],
-             "flac": ["-c:a", "flac"], "wav": ["-c:a", "pcm_s16le"]}.get(fmt)
+    codec = _audio_codec_for(fmt)
     if not codec:
         raise ConversionError(f"Normalize does not support .{fmt}.")
     out = _out(ws, src, "Normalized")
     run_ffmpeg(["-i", str(src), "-map", "0:a:0", "-vn", "-af", "loudnorm=I=-16:TP=-1.5:LRA=11", *codec, str(out)],
-               probe(src)["duration"], progress, cancel)
+               probe(src)["duration"], progress, cancel, job_id=job_id)
     return out
 
 
-def trim_media(src: Path, ws: Workspace, p: dict, progress, cancel) -> Path:
+def trim_media(src: Path, ws: Workspace, p: dict, progress, cancel, job_id: Optional[str] = None) -> Path:
     info = probe(src)
     s, e = float(p.get("start", 0)), float(p.get("end", 0)) or info["duration"]
     if s < 0 or e <= s or s >= info["duration"]:
@@ -448,22 +516,28 @@ def trim_media(src: Path, ws: Workspace, p: dict, progress, cancel) -> Path:
     fmt = fmt_of(src)
     out = _out(ws, src, "Trimmed")
     if family(fmt) == "video":
-        args = ["-ss", str(s), "-to", str(e), "-i", str(src), "-map", "0:v:0", "-map", "0:a:0?", "-c:v", "libx264",
-                "-crf", "20", "-pix_fmt", "yuv420p", "-vf", engine.EVEN, "-c:a", "aac", "-b:a", "192k"]
+        if fmt == "webm":
+            v_codec = ["-c:v", "libvpx-vp9", "-crf", "30", "-b:v", "0", "-row-mt", "1",
+                       "-pix_fmt", "yuv420p", "-vf", engine.EVEN, "-c:a", "libopus", "-b:a", "128k"]
+        else:
+            v_codec = ["-c:v", "libx264", "-crf", "20", "-pix_fmt", "yuv420p", "-vf", engine.EVEN,
+                       "-c:a", "aac", "-b:a", "192k"]
+            if fmt in ("mp4", "mov", "m4v"):
+                v_codec += ["-movflags", "+faststart"]
+        args = ["-ss", str(s), "-to", str(e), "-i", str(src), "-map", "0:v:0", "-map", "0:a:0?", *v_codec]
     else:
-        codec = {"mp3": ["-c:a", "libmp3lame", "-q:a", "2"], "m4a": ["-c:a", "aac", "-b:a", "192k"],
-                 "aac": ["-c:a", "aac", "-b:a", "192k", "-f", "adts"], "ogg": ["-c:a", "libvorbis", "-q:a", "5"],
-                 "flac": ["-c:a", "flac"], "wav": ["-c:a", "pcm_s16le"]}.get(fmt, ["-c:a", "pcm_s16le"])
+        codec = _audio_codec_for(fmt) or ["-c:a", "pcm_s16le"]
         args = ["-ss", str(s), "-to", str(e), "-i", str(src), "-map", "0:a:0", "-vn", *codec]
-    run_ffmpeg(args + [str(out)], e - s, progress, cancel)
+    run_ffmpeg(args + [str(out)], e - s, progress, cancel, job_id=job_id)
     return out
 
 
-def speed_video(src: Path, ws: Workspace, p: dict, progress, cancel) -> Path:
+def speed_video(src: Path, ws: Workspace, p: dict, progress, cancel, job_id: Optional[str] = None) -> Path:
     f = float(p.get("factor", 2.0))
     if not 0.25 <= f <= 4:
         raise ConversionError("Speed must be between 0.25x and 4x.")
     info = probe(src)
+    fmt = fmt_of(src)
     chain, x = [], f
     while x > 2.0:
         chain.append("atempo=2.0"); x /= 2
@@ -473,31 +547,41 @@ def speed_video(src: Path, ws: Workspace, p: dict, progress, cancel) -> Path:
     out = _out(ws, src, f"{f:g}x")
     args = ["-i", str(src), "-filter_complex", f"[0:v]setpts=PTS/{f},{engine.EVEN}[v];[0:a]{','.join(chain)}[a]" if info["audio"]
             else f"[0:v]setpts=PTS/{f},{engine.EVEN}[v]", "-map", "[v]"]
-    if info["audio"]:
-        args += ["-map", "[a]", "-c:a", "aac", "-b:a", "192k"]
-    args += ["-c:v", "libx264", "-crf", "20", "-pix_fmt", "yuv420p", str(out)]
-    run_ffmpeg(args, info["duration"] / f, progress, cancel)
+    if fmt == "webm":
+        if info["audio"]:
+            args += ["-map", "[a]", "-c:a", "libopus", "-b:a", "128k"]
+        args += ["-c:v", "libvpx-vp9", "-crf", "30", "-b:v", "0", "-row-mt", "1", "-pix_fmt", "yuv420p", str(out)]
+    else:
+        if info["audio"]:
+            args += ["-map", "[a]", "-c:a", "aac", "-b:a", "192k"]
+        args += ["-c:v", "libx264", "-crf", "20", "-pix_fmt", "yuv420p"]
+        if fmt in ("mp4", "mov", "m4v"):
+            args += ["-movflags", "+faststart"]
+        args.append(str(out))
+    run_ffmpeg(args, info["duration"] / f, progress, cancel, job_id=job_id)
     return out
 
 
-def snapshot(src: Path, ws: Workspace, p: dict, progress, cancel) -> Path:
+def snapshot(src: Path, ws: Workspace, p: dict, progress, cancel, job_id: Optional[str] = None) -> Path:
     t = float(p.get("time", 0))
     info = probe(src)
     if t < 0 or t > info["duration"]:
         raise ConversionError("Snapshot time is outside the video.")
     out = _out(ws, src, f"Snapshot {t:g}s", "png")
-    run_ffmpeg(["-ss", str(t), "-i", str(src), "-frames:v", "1", str(out)], 0, progress, cancel)
+    run_ffmpeg(["-ss", str(t), "-i", str(src), "-frames:v", "1", str(out)], 0, progress, cancel, job_id=job_id)
     if not out.exists():
         raise ConversionError("No frame could be extracted at that time.")
     return out
 
 
-def join_videos(srcs, ws: Workspace, progress, cancel) -> Path:
+def join_videos(srcs, ws: Workspace, progress, cancel, job_id: Optional[str] = None) -> Path:
+    if not srcs:
+        raise ConversionError("No videos selected to join.")
     infos = [probe(s) for s in srcs]
     st_w = infos[0].get("width") or 1920
     st_h = infos[0].get("height") or 1080
-    scale = min(1.0, 1920 / max(st_w, st_h))
-    W, H = int(st_w * scale) // 2 * 2, int(st_h * scale) // 2 * 2
+    scale = min(1.0, 1920 / max(1, st_w, st_h))
+    W, H = max(2, int(st_w * scale) // 2 * 2), max(2, int(st_h * scale) // 2 * 2)
     args, parts, ins = [], [], []
     for i, (s, inf) in enumerate(zip(srcs, infos)):
         args += ["-i", str(s)]
@@ -511,7 +595,7 @@ def join_videos(srcs, ws: Workspace, progress, cancel) -> Path:
     out = ws.path("Joined Video.mp4")
     run_ffmpeg([*args, "-filter_complex", ";".join(parts), "-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-crf", "20",
                 "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(out)],
-               sum(i["duration"] for i in infos), progress, cancel)
+               sum(i["duration"] for i in infos), progress, cancel, job_id=job_id)
     return out
 
 
@@ -649,15 +733,19 @@ def _resolve_resize(p: dict, orig_w: int, orig_h: int) -> tuple[int, int]:
 def resize_image(src: Path, ws: Workspace, p: dict, settings) -> Path:
     from PIL import Image, ImageOps
     raw = engine.load_image(src)
+    frames = []
     try:
         n = getattr(raw, "n_frames", 1)
         fmt = fmt_of(src)
-        tw, th = _resolve_resize(p, raw.width, raw.height)
-        suffix = f"{tw}x{th}"
-        out = _out(ws, src, suffix)
 
         if n > 1 and fmt == "webp":
-            frames, durs = [], []
+            raw.seek(0)
+            first = ImageOps.exif_transpose(raw)
+            tw, th = _resolve_resize(p, first.width, first.height)
+            if first is not raw:
+                first.close()
+            out = _out(ws, src, f"{tw}x{th}")
+            durs = []
             for i in range(n):
                 raw.seek(i)
                 durs.append(raw.info.get("duration", 100))
@@ -667,6 +755,8 @@ def resize_image(src: Path, ws: Workspace, p: dict, settings) -> Path:
             frames[0].save(out, fmt.upper(), **kw)
         else:
             im = ImageOps.exif_transpose(raw)
+            tw, th = _resolve_resize(p, im.width, im.height)
+            out = _out(ws, src, f"{tw}x{th}")
             resized = im.resize((tw, th), Image.LANCZOS)
             try:
                 _save_same(resized, out, fmt, settings.jpg_quality)
@@ -682,13 +772,18 @@ def resize_image(src: Path, ws: Workspace, p: dict, settings) -> Path:
                         pass
         return out
     finally:
+        for fr in frames:
+            try:
+                fr.close()
+            except Exception:
+                pass
         try:
             raw.close()
         except Exception:
             pass
 
 
-def resize_video(src: Path, ws: Workspace, p: dict, progress, cancel) -> Path:
+def resize_video(src: Path, ws: Workspace, p: dict, progress, cancel, job_id: Optional[str] = None) -> Path:
     info = probe(src)
     if not info["video"]:
         raise ConversionError("The source has no video stream.")
@@ -700,14 +795,20 @@ def resize_video(src: Path, ws: Workspace, p: dict, progress, cancel) -> Path:
     suffix = f"{tw}x{th}"
     out = _out(ws, src, suffix)
     vf = f"scale={tw}:{th}:flags=lanczos"
-    args = ["-i", str(src), "-map", "0:v:0", "-map", "0:a:0?",
-            "-c:v", "libx264", "-preset", "medium", "-crf", "20",
-            "-pix_fmt", "yuv420p", "-vf", vf,
-            "-c:a", "aac", "-b:a", "192k"]
     fmt = fmt_of(src)
-    if fmt in ("mp4", "mov", "m4v"):
-        args += ["-movflags", "+faststart"]
-    run_ffmpeg(args + [str(out)], info["duration"], progress, cancel)
+    if fmt == "webm":
+        args = ["-i", str(src), "-map", "0:v:0", "-map", "0:a:0?",
+                "-c:v", "libvpx-vp9", "-crf", "30", "-b:v", "0", "-row-mt", "1",
+                "-pix_fmt", "yuv420p", "-vf", vf,
+                "-c:a", "libopus", "-b:a", "128k"]
+    else:
+        args = ["-i", str(src), "-map", "0:v:0", "-map", "0:a:0?",
+                "-c:v", "libx264", "-preset", "medium", "-crf", "20",
+                "-pix_fmt", "yuv420p", "-vf", vf,
+                "-c:a", "aac", "-b:a", "192k"]
+        if fmt in ("mp4", "mov", "m4v"):
+            args += ["-movflags", "+faststart"]
+    run_ffmpeg(args + [str(out)], info["duration"], progress, cancel, job_id=job_id)
     return out
 
 
@@ -728,7 +829,7 @@ def resize_pdf(src: Path, ws: Workspace, p: dict) -> Path:
             zoom = scale_pct / 100.0
             suffix = f"{scale_pct}pct"
         else:
-            tw, th = _resolve_resize(p, int(pw), int(ph))
+            tw, th = _resolve_resize(p, max(1, int(round(pw))), max(1, int(round(ph))))
             zoom = tw / pw if pw > 0 else 1.0
             suffix = f"{tw}x{th}"
 
@@ -744,7 +845,7 @@ def resize_pdf(src: Path, ws: Workspace, p: dict) -> Path:
         return out
 
 
-def target_compress_video(src: Path, ws: Workspace, params: dict, progress, cancel) -> Path:
+def target_compress_video(src: Path, ws: Workspace, params: dict, progress, cancel, job_id: Optional[str] = None) -> Path:
     info = probe(src)
     dur = float(info.get("duration") or 0)
     if dur <= 0:
@@ -795,15 +896,18 @@ def target_compress_video(src: Path, ws: Workspace, params: dict, progress, canc
     import sys
     log_prefix = ws.path("_ff2pass")
     pass1_args = [
-        "-i", str(src), "-c:v", "libx264", "-b:v", f"{v_bitrate_k}k",
+        "-i", str(src), "-map", "0:v:0", "-c:v", "libx264", "-b:v", f"{v_bitrate_k}k",
         "-preset", "fast", "-maxrate", f"{int(v_bitrate_k * 1.5)}k", "-bufsize", f"{2 * v_bitrate_k}k",
         "-x264-params", "rc-lookahead=15:sync-lookahead=4:mbtree=1",
         "-max_muxing_queue_size", "1024",
+        "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+        "-pix_fmt", "yuv420p",
         "-pass", "1", "-passlogfile", str(log_prefix), "-an", "-f", "null",
         ("NUL" if sys.platform == "win32" else "/dev/null")
     ]
     pass2_args = [
-        "-i", str(src), "-c:v", "libx264", "-b:v", f"{v_bitrate_k}k",
+        "-i", str(src), "-map", "0:v:0", *(["-map", "0:a:0?"] if has_audio else []),
+        "-c:v", "libx264", "-b:v", f"{v_bitrate_k}k",
         "-preset", "fast", "-maxrate", f"{int(v_bitrate_k * 1.5)}k", "-bufsize", f"{2 * v_bitrate_k}k",
         "-x264-params", "rc-lookahead=15:sync-lookahead=4:mbtree=1",
         "-max_muxing_queue_size", "1024",
@@ -817,14 +921,15 @@ def target_compress_video(src: Path, ws: Workspace, params: dict, progress, canc
         pass2_args += ["-an"]
     pass2_args += ["-movflags", "+faststart", str(out)]
 
-    run_ffmpeg(pass1_args, dur, lambda f: progress(f * 0.45), cancel)
-    run_ffmpeg(pass2_args, dur, lambda f: progress(0.45 + f * 0.55), cancel)
-
-    for p in ws.work.glob("_ff2pass*"):
-        try:
-            p.unlink()
-        except OSError:
-            pass
+    try:
+        run_ffmpeg(pass1_args, dur, lambda f: progress(f * 0.45), cancel, job_id=job_id)
+        run_ffmpeg(pass2_args, dur, lambda f: progress(0.45 + f * 0.55), cancel, job_id=job_id)
+    finally:
+        for p in ws.work.glob("_ff2pass*"):
+            try:
+                p.unlink()
+            except OSError:
+                pass
     return out
 
 
@@ -887,7 +992,7 @@ def build_audio_filter(vol_pct: int = 100, eq_preset: str = "Flat") -> str:
     return ",".join(filters)
 
 
-def volume_boost(src: Path, ws: Workspace, params: dict, progress, cancel) -> Path:
+def volume_boost(src: Path, ws: Workspace, params: dict, progress, cancel, job_id: Optional[str] = None) -> Path:
     info = probe(src)
     if not info.get("audio"):
         raise ConversionError("The source has no audio stream to amplify.")
@@ -907,26 +1012,32 @@ def volume_boost(src: Path, ws: Workspace, params: dict, progress, cancel) -> Pa
 
     sf = fmt_of(src)
     fam = family(sf)
-    slug = preset.split()[0] if preset and preset not in ("Flat", "Flat (Original)") else ""
+    p_clean = (preset or "").strip()
+    slug = p_clean.split()[0] if p_clean and p_clean not in ("Flat", "Flat (Original)") else ""
     suffix = f"Vol_{vol_pct}pct_{slug}" if slug else f"Vol_{vol_pct}pct"
     out = _out(ws, src, suffix)
 
     if fam == "video":
-        a_codec = ["-c:a", "libopus", "-b:a", "128k"] if sf == "webm" else ["-c:a", "aac", "-b:a", "192k"]
+        if sf == "webm":
+            a_codec = ["-c:a", "libopus", "-b:a", "128k"]
+        elif sf == "avi":
+            a_codec = ["-c:a", "libmp3lame", "-q:a", "2"]
+        else:
+            a_codec = ["-c:a", "aac", "-b:a", "192k"]
         args = ["-i", str(src), "-c:v", "copy", "-filter:a", af, *a_codec, str(out)]
     else:
         if sf == "mp3":
-            args = ["-i", str(src), "-filter:a", af, "-c:a", "libmp3lame", "-q:a", "2", str(out)]
+            args = ["-i", str(src), "-map", "0:a:0", "-vn", "-filter:a", af, "-c:a", "libmp3lame", "-q:a", "2", str(out)]
         elif sf in engine.AUDIO_CODEC:
             codec = [a.replace("{abr}", "192") for a in engine.AUDIO_CODEC[sf]]
-            args = ["-i", str(src), "-filter:a", af, *codec, str(out)]
+            args = ["-i", str(src), "-map", "0:a:0", "-vn", "-filter:a", af, *codec, str(out)]
         else:
-            args = ["-i", str(src), "-filter:a", af, str(out)]
-    run_ffmpeg(args, info.get("duration", 0), progress, cancel)
+            args = ["-i", str(src), "-map", "0:a:0", "-vn", "-filter:a", af, str(out)]
+    run_ffmpeg(args, info.get("duration", 0), progress, cancel, job_id=job_id)
     return out
 
 
-def audio_equalizer(src: Path, ws: Workspace, params: dict, progress, cancel) -> Path:
+def audio_equalizer(src: Path, ws: Workspace, params: dict, progress, cancel, job_id: Optional[str] = None) -> Path:
     info = probe(src)
     if not info.get("audio"):
         raise ConversionError("The source has no audio stream for equalizer.")
@@ -946,22 +1057,28 @@ def audio_equalizer(src: Path, ws: Workspace, params: dict, progress, cancel) ->
     af = ",".join(filters) if filters else "anull"
     sf = fmt_of(src)
     fam = family(sf)
-    slug = preset.split()[0]
+    p_clean = (preset or "EQ").strip()
+    slug = p_clean.split()[0] if p_clean else "EQ"
     suffix = f"EQ_{slug}_{vol_pct}pct" if vol_pct != 100 else f"EQ_{slug}"
     out = _out(ws, src, suffix)
 
     if fam == "video":
-        a_codec = ["-c:a", "libopus", "-b:a", "128k"] if sf == "webm" else ["-c:a", "aac", "-b:a", "192k"]
+        if sf == "webm":
+            a_codec = ["-c:a", "libopus", "-b:a", "128k"]
+        elif sf == "avi":
+            a_codec = ["-c:a", "libmp3lame", "-q:a", "2"]
+        else:
+            a_codec = ["-c:a", "aac", "-b:a", "192k"]
         args = ["-i", str(src), "-c:v", "copy", "-filter:a", af, *a_codec, str(out)]
     else:
         if sf == "mp3":
-            args = ["-i", str(src), "-filter:a", af, "-c:a", "libmp3lame", "-q:a", "2", str(out)]
+            args = ["-i", str(src), "-map", "0:a:0", "-vn", "-filter:a", af, "-c:a", "libmp3lame", "-q:a", "2", str(out)]
         elif sf in engine.AUDIO_CODEC:
             codec = [a.replace("{abr}", "192") for a in engine.AUDIO_CODEC[sf]]
-            args = ["-i", str(src), "-filter:a", af, *codec, str(out)]
+            args = ["-i", str(src), "-map", "0:a:0", "-vn", "-filter:a", af, *codec, str(out)]
         else:
-            args = ["-i", str(src), "-filter:a", af, str(out)]
-    run_ffmpeg(args, info.get("duration", 0), progress, cancel)
+            args = ["-i", str(src), "-map", "0:a:0", "-vn", "-filter:a", af, str(out)]
+    run_ffmpeg(args, info.get("duration", 0), progress, cancel, job_id=job_id)
     return out
 
 
@@ -1033,10 +1150,15 @@ class ToolResult(tuple):
 
 
 def run_tool(tool_id: str, sources, params: dict, settings, progress=_noop,
-             cancel: Optional[threading.Event] = None):
+             cancel: Optional[threading.Event] = None,
+             job_id: Optional[str] = None):
     """Run a tool. Returns (outputs, errors[(name, message)])."""
     t = BY_ID[tool_id]
     sources = [Path(s) for s in sources]
+    if tool_id == "pack_zip":
+        published = engine.archive_paths(sources, "zip", settings, progress, cancel,
+                                         custom_name=(params or {}).get("custom_name", ""))
+        return ToolResult(published, [])
     for s in sources:
         if not s.is_file():
             raise ConversionError(f"Source file not found: {s}")
@@ -1052,7 +1174,7 @@ def run_tool(tool_id: str, sources, params: dict, settings, progress=_noop,
             elif tool_id == "collage":
                 collage(sources, ws, params)
             elif tool_id == "join":
-                join_videos(sources, ws, progress, cancel)
+                join_videos(sources, ws, progress, cancel, job_id=job_id)
             progress(1.0)
             published = ws.publish()
             if params.get("custom_name"):
@@ -1069,10 +1191,10 @@ def run_tool(tool_id: str, sources, params: dict, settings, progress=_noop,
                     raise Cancelled()
                 if tool_id == "compress":
                     (compress_image(s, ws, params, settings) if fam == "image" else
-                     pdf_compress(s, ws) if fam == "pdf" else compress_media(s, ws, params, sub, cancel))
+                     pdf_compress(s, ws) if fam == "pdf" else compress_media(s, ws, params, sub, cancel, job_id=job_id))
                 elif tool_id == "metadata":
                     (strip_image(s, ws) if fam == "image" else pdf_strip(s, ws) if fam == "pdf"
-                     else strip_media(s, ws, sub, cancel))
+                     else strip_media(s, ws, sub, cancel, job_id=job_id))
                 elif tool_id == "edit":
                     edit_image(s, ws, params, settings)
                 elif tool_id == "crop":
@@ -1080,15 +1202,15 @@ def run_tool(tool_id: str, sources, params: dict, settings, progress=_noop,
                 elif tool_id == "addbg":
                     add_background(s, ws, params, settings)
                 elif tool_id == "normalize":
-                    normalize_audio(s, ws, sub, cancel)
+                    normalize_audio(s, ws, sub, cancel, job_id=job_id)
                 elif tool_id == "trim":
-                    trim_media(s, ws, params, sub, cancel)
+                    trim_media(s, ws, params, sub, cancel, job_id=job_id)
                 elif tool_id == "remove_audio":
-                    remove_audio(s, ws, sub, cancel)
+                    remove_audio(s, ws, sub, cancel, job_id=job_id)
                 elif tool_id == "speed":
-                    speed_video(s, ws, params, sub, cancel)
+                    speed_video(s, ws, params, sub, cancel, job_id=job_id)
                 elif tool_id == "snapshot":
-                    snapshot(s, ws, params, sub, cancel)
+                    snapshot(s, ws, params, sub, cancel, job_id=job_id)
                 elif tool_id == "split_pdf":
                     pdf_split(s, ws)
                 elif tool_id == "extract":
@@ -1097,17 +1219,17 @@ def run_tool(tool_id: str, sources, params: dict, settings, progress=_noop,
                     if fam == "image":
                         resize_image(s, ws, params, settings)
                     elif fam == "video":
-                        resize_video(s, ws, params, sub, cancel)
+                        resize_video(s, ws, params, sub, cancel, job_id=job_id)
                     elif fam == "pdf":
                         resize_pdf(s, ws, params)
                     else:
                         raise ConversionError(f"Resize does not support .{fmt_of(s)} files.")
                 elif tool_id == "target_compress":
-                    target_compress_video(s, ws, params, sub, cancel)
+                    target_compress_video(s, ws, params, sub, cancel, job_id=job_id)
                 elif tool_id == "volume":
-                    volume_boost(s, ws, params, sub, cancel)
+                    volume_boost(s, ws, params, sub, cancel, job_id=job_id)
                 elif tool_id == "eq":
-                    audio_equalizer(s, ws, params, sub, cancel)
+                    audio_equalizer(s, ws, params, sub, cancel, job_id=job_id)
                 elif tool_id == "extract_text":
                     extract_text_tool(s, ws, params)
                 else:
@@ -1126,18 +1248,28 @@ def run_tool(tool_id: str, sources, params: dict, settings, progress=_noop,
     return ToolResult(outs, errs)
 
 
+run = run_tool
+
+
 # ------------------------------------------------------------------ live previews (used by the option dialogs)
 PREVIEW_TOOLS = ("edit", "addbg", "compress", "collage", "trim", "speed", "snapshot", "resize", "target_compress", "volume", "eq")
 _THUMBS: OrderedDict = OrderedDict()
+_THUMBS_LOCK = threading.Lock()
 _MAX_THUMBS = 64
 
 
 def thumb(path, box=(500, 340)):
     """Cached, orientation-corrected RGBA thumbnail of an image file (LRU bounded)."""
-    key = (str(path), box)
-    if key in _THUMBS:
-        _THUMBS.move_to_end(key)
-        return _THUMBS[key].copy()
+    p = Path(path)
+    try:
+        st = p.stat()
+        key = (str(p), st.st_mtime_ns, st.st_size, box)
+    except OSError:
+        key = (str(p), 0, 0, box)
+    with _THUMBS_LOCK:
+        if key in _THUMBS:
+            _THUMBS.move_to_end(key)
+            return _THUMBS[key].copy()
     from PIL import ImageOps
     raw = engine.load_image(path)
     try:
@@ -1148,20 +1280,30 @@ def thumb(path, box=(500, 340)):
         except Exception:
             pass
     im.thumbnail(box)
-    _THUMBS[key] = im
-    if len(_THUMBS) > _MAX_THUMBS:
-        _THUMBS.popitem(last=False)
-    return im.copy()
+    with _THUMBS_LOCK:
+        _THUMBS[key] = im
+        _THUMBS.move_to_end(key)
+        if len(_THUMBS) > _MAX_THUMBS:
+            _, evicted = _THUMBS.popitem(last=False)
+            try:
+                evicted.close()
+            except Exception:
+                pass
+        return im.copy()
 
 
 def media_frame(src, t: float, width: int = 480):
-    import os, subprocess, tempfile
+    import subprocess, tempfile
     from PIL import Image
     fd, out = tempfile.mkstemp(suffix=".png"); os.close(fd)
     try:
-        subprocess.run([need_tool("ffmpeg"), "-hide_banner", "-loglevel", "error", "-y", "-ss", f"{max(0.0, t):.3f}",
-                        "-i", str(src), "-frames:v", "1", "-vf", f"scale={width}:-2", out],
-                       capture_output=True, creationflags=engine.NOWIN, timeout=15)
+        try:
+            subprocess.run([need_tool("ffmpeg"), "-hide_banner", "-loglevel", "error", "-y", "-ss", f"{max(0.0, t):.3f}",
+                            "-i", str(src), "-frames:v", "1", "-vf", f"scale={width}:-2", out],
+                           capture_output=True, creationflags=engine.NOWIN,
+                           env=engine.clean_subprocess_env(), timeout=15)
+        except subprocess.TimeoutExpired:
+            raise ConversionError("Timed out extracting video preview frame.")
         if not os.path.exists(out) or os.path.getsize(out) == 0:
             raise ConversionError("No frame at that time.")
         with Image.open(out) as im:
@@ -1175,15 +1317,19 @@ def media_frame(src, t: float, width: int = 480):
 
 
 def waveform_image(src, w: int = 500, h: int = 120):
-    import os, subprocess, tempfile
+    import subprocess, tempfile
     from PIL import Image
     fd, out = tempfile.mkstemp(suffix=".png"); os.close(fd)
     try:
-        subprocess.run([need_tool("ffmpeg"), "-hide_banner", "-loglevel", "error", "-y", "-vn", "-threads", "2",
-                        "-t", "180", "-i", str(src), "-filter_complex",
-                        f"aformat=channel_layouts=mono,showwavespic=s={w}x{h}:colors=white", "-max_muxing_queue_size", "1024",
-                        "-frames:v", "1", out],
-                       capture_output=True, creationflags=engine.NOWIN, timeout=15)
+        try:
+            subprocess.run([need_tool("ffmpeg"), "-hide_banner", "-loglevel", "error", "-y", "-vn", "-threads", "2",
+                            "-t", "180", "-i", str(src), "-filter_complex",
+                            f"aformat=channel_layouts=mono,showwavespic=s={w}x{h}:colors=white", "-max_muxing_queue_size", "1024",
+                            "-frames:v", "1", out],
+                           capture_output=True, creationflags=engine.NOWIN,
+                           env=engine.clean_subprocess_env(), timeout=15)
+        except subprocess.TimeoutExpired:
+            raise ConversionError("Timed out generating audio waveform.")
         if not os.path.exists(out) or os.path.getsize(out) == 0:
             raise ConversionError("Could not draw the waveform.")
         with Image.open(out) as im:
@@ -1227,38 +1373,64 @@ def make_preview(tool_id: str, paths, p: dict):
     if tool_id == "resize":
         if fam in ("image", "pdf"):
             if fam == "pdf":
+                im = None
                 try:
                     fz = engine._fitz()
                     with fz.open(str(src)) as doc:
                         if len(doc) > 0:
-                            orig_w, orig_h = int(round(doc[0].rect.width)), int(round(doc[0].rect.height))
+                            page = doc[0]
+                            orig_w, orig_h = max(1, int(round(page.rect.width))), max(1, int(round(page.rect.height)))
+                            pix = page.get_pixmap(dpi=72, alpha=False)
+                            im = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
                         else:
                             orig_w, orig_h = 595, 842
                 except Exception:
                     orig_w, orig_h = 595, 842
+                tw, th = _resolve_resize(p, orig_w, orig_h)
+                if im is not None:
+                    try:
+                        preview = im.resize((max(1, min(tw, 500)), max(1, min(th, 340))), Image.LANCZOS)
+                    finally:
+                        im.close()
+                    return preview, f"Output: {tw} × {th} px"
+                return None, f"Output: {tw} × {th} px"
             else:
+                from PIL import ImageOps
                 try:
-                    with engine.load_image(src) as full_im:
-                        orig_w, orig_h = full_im.width, full_im.height
+                    raw_im = engine.load_image(src)
+                    try:
+                        transposed = ImageOps.exif_transpose(raw_im)
+                        orig_w, orig_h = transposed.width, transposed.height
+                        if transposed is not raw_im:
+                            transposed.close()
+                    finally:
+                        raw_im.close()
                 except Exception:
                     im_tmp = thumb(src)
                     orig_w, orig_h = im_tmp.width, im_tmp.height
+                    im_tmp.close()
 
-            tw, th = _resolve_resize(p, orig_w, orig_h)
-            im = thumb(src)
-            from PIL import Image
-            preview = im.resize((max(1, min(tw, 500)), max(1, min(th, 340))), Image.LANCZOS)
-            return preview, f"Output: {tw} × {th} px"
+                tw, th = _resolve_resize(p, orig_w, orig_h)
+                im = thumb(src)
+                try:
+                    preview = im.resize((max(1, min(tw, 500)), max(1, min(th, 340))), Image.LANCZOS)
+                finally:
+                    im.close()
+                return preview, f"Output: {tw} × {th} px"
         if fam == "video":
             v_info = probe(src)
             ow, oh = v_info.get("width") or 1920, v_info.get("height") or 1080
             tw, th = _resolve_resize(p, ow, oh)
-            tw, th = tw // 2 * 2, th // 2 * 2
+            tw, th = max(2, tw // 2 * 2), max(2, th // 2 * 2)
             return media_frame(src, 0.5), f"Original: {ow} × {oh} px → Target: {tw} × {th} px"
         return None, ""
     if tool_id == "collage":
         ims = [thumb(x, (170, 170)) for x in paths]
-        return build_collage(ims, p, 170), f"{len(ims)} images"
+        try:
+            return build_collage(ims, p, 170), f"{len(ims)} images"
+        finally:
+            for im in ims:
+                im.close()
     if tool_id == "compress":
         note = f" (previewing the first of {len(paths)} files)" if len(paths) > 1 else ""
         orig = src.stat().st_size
@@ -1275,7 +1447,8 @@ def make_preview(tool_id: str, paths, p: dict):
                     im.load()
             finally:
                 shutil.rmtree(tmpdir, ignore_errors=True)
-            return im, f"Original {_hsize(orig)} → {_hsize(new)} ({(1 - new / orig) * 100:.0f}% smaller){note}"
+            pct = (1 - new / orig) * 100 if orig > 0 else 0.0
+            return im, f"Original {_hsize(orig)} → {_hsize(new)} ({pct:.0f}% smaller){note}"
         if fam == "video":
             return media_frame(src, 0.5), f"Original {_hsize(orig)}. The exact size is known after compressing{note}"
         if fam == "audio":
@@ -1287,7 +1460,7 @@ def make_preview(tool_id: str, paths, p: dict):
         t = float(p.get("time", 0))
         return media_frame(src, min(t, max(0.0, dur - 0.05))), f"Frame at {t:.2f}s of {dur:.2f}s"
     if tool_id == "speed":
-        f = float(p.get("factor", 2.0))
+        f = max(0.01, float(p.get("factor", 2.0)))
         return media_frame(src, dur / 2), f"{f:g}× speed: {dur:.1f}s → {dur / f:.1f}s"
     if tool_id == "trim":
         s0 = max(0.0, float(p.get("start", 0)))
@@ -1298,10 +1471,14 @@ def make_preview(tool_id: str, paths, p: dict):
             return draw_trim_markers(waveform_image(src), s0, e0, dur), txt
         a = media_frame(src, s0, 300)
         b = media_frame(src, max(s0, e0 - 0.1), 300)
-        canvas = Image.new("RGB", (a.width + b.width + 12, max(a.height, b.height) + 22), (20, 22, 26))
-        canvas.paste(a, (0, 22)); canvas.paste(b, (a.width + 12, 22))
+        aw = a.width
+        try:
+            canvas = Image.new("RGB", (aw + b.width + 12, max(a.height, b.height) + 22), (20, 22, 26))
+            canvas.paste(a, (0, 22)); canvas.paste(b, (aw + 12, 22))
+        finally:
+            a.close(); b.close()
         d = ImageDraw.Draw(canvas)
-        d.text((6, 5), f"START {s0:.2f}s", fill="white"); d.text((a.width + 18, 5), f"END {e0:.2f}s", fill="white")
+        d.text((6, 5), f"START {s0:.2f}s", fill="white"); d.text((aw + 18, 5), f"END {e0:.2f}s", fill="white")
         return canvas, txt
     if tool_id == "target_compress":
         preset = p.get("preset", "<25 MB (Discord)")

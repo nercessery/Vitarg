@@ -1,6 +1,6 @@
 """Background workers and progress window with Conversion Preview, Auto Rename, and Undo / Rollback."""
 from __future__ import annotations
-import os, subprocess, sys, threading, time
+import os, subprocess, sys, threading, time, uuid
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QThread, Signal, QTimer, QRectF
@@ -93,8 +93,9 @@ class JobWindow(Panel):
     job_done = Signal(object)      # not 'finished': that name belongs to QDialog
 
     def __init__(self, title: str, subtitle: str, fn, sources: list[str] = None,
-                 target_or_tool: str = "", custom_name: str = ""):
+                 target_or_tool: str = "", custom_name: str = "", job_id: str | None = None):
         super().__init__(title, 420)
+        self.job_id = job_id or uuid.uuid4().hex[:10]
         self.sources = [str(Path(s)) for s in (sources or [])]
         self.target = target_or_tool
         self.custom_name = custom_name
@@ -102,6 +103,7 @@ class JobWindow(Panel):
         self._auto_close_timer = None
         self._countdown = 8
         self._released = False
+        self._closing = False
 
         self.sub = QLabel(subtitle)
         self.sub.setObjectName("hint")
@@ -149,7 +151,7 @@ class JobWindow(Panel):
         cpu_lay.setSpacing(6)
 
         mode = engine.get_cpu_mode()
-        badge_text = "🍃 CPU: Eco Modu" if mode == "eco" else "⚡ CPU: Standart Mod"
+        badge_text = "🍃 CPU: Eco Mode" if mode == "eco" else "⚡ CPU: Full Speed"
         self.cpu_lbl = QLabel(badge_text)
         self.cpu_lbl.setStyleSheet(
             "color: #C4B5FD; background: rgba(124, 58, 237, 0.2); border: 1px solid rgba(139, 92, 246, 0.35); "
@@ -173,11 +175,13 @@ class JobWindow(Panel):
     def _set_cpu_mode(self, mode: str):
         engine.set_cpu_mode(mode)
         mode_now = engine.get_cpu_mode()
-        badge_text = "🍃 CPU: Eco Modu" if mode_now == "eco" else "⚡ CPU: Standart Mod"
+        badge_text = "🍃 CPU: Eco Mode" if mode_now == "eco" else "⚡ CPU: Full Speed"
         if hasattr(self, "cpu_lbl"):
             self.cpu_lbl.setText(badge_text)
 
     def _done(self, outs, errs):
+        if self._closing or (hasattr(self, "worker") and self.worker.cancel.is_set()):
+            return
         if hasattr(self, "cpu_container"):
             self.cpu_container.hide()
         if errs:
@@ -188,10 +192,10 @@ class JobWindow(Panel):
         self.bar.set_value(1.0)
         self.bar.hide()
         self.rename_container.hide()
-        notify_explorer(outs)
-
-        # Record to Undo Manager
-        undo_manager.record(self.windowTitle(), outs)
+        if outs:
+            notify_explorer(outs)
+            # Record to Undo Manager
+            undo_manager.record(self.windowTitle(), outs)
 
         # Update Subtitle & Show result details
         out_names = [Path(o).name for o in outs[:3]]
@@ -313,15 +317,17 @@ class JobWindow(Panel):
             target = Path(self.outputs[0])
             try:
                 if sys.platform == "win32":
-                    subprocess.Popen(f'explorer /select,"{target}"')
+                    subprocess.Popen(["explorer", "/select,", os.path.normpath(str(target))])
                 elif sys.platform == "darwin":
                     subprocess.Popen(["open", str(target.parent)])
                 else:
-                    subprocess.Popen(["xdg-open", str(target.parent)])
+                    subprocess.Popen(["xdg-open", str(target.parent)], env=engine.clean_subprocess_env())
             except Exception:
                 pass
 
     def _fail(self, errs, partial=False):
+        if self._closing or (hasattr(self, "worker") and self.worker.cancel.is_set()):
+            return
         if hasattr(self, "cpu_container"):
             self.cpu_container.hide()
         self.bar.hide()
@@ -339,28 +345,45 @@ class JobWindow(Panel):
         self.show()
         self.raise_()
 
-    def close_and_release(self):
-        if self._auto_close_timer:
-            self._auto_close_timer.stop()
-        if hasattr(self, "worker") and self.worker and self.worker.isRunning():
-            self.worker.cancel.set()
-            engine.kill_active_processes()
-            self.worker.wait(1500)
-        self.hide()
+    def _emit_released(self):
         if not getattr(self, "_released", False):
             self._released = True
             self.job_done.emit(self)
 
-    def closeEvent(self, e):
+    def _kill_job_procs(self):
+        if hasattr(engine, "kill_job_processes"):
+            engine.kill_job_processes(self.job_id)
+        else:
+            engine.kill_active_processes()
+
+    def close_and_release(self):
+        self._closing = True
         if self._auto_close_timer:
             self._auto_close_timer.stop()
+        still_running = False
         if hasattr(self, "worker") and self.worker and self.worker.isRunning():
             self.worker.cancel.set()
-            engine.kill_active_processes()
-            self.worker.wait(1500)
-        if not getattr(self, "_released", False):
-            self._released = True
-            self.job_done.emit(self)
+            self._kill_job_procs()
+            if not self.worker.wait(1500):
+                still_running = True
+                self.worker.finished.connect(self._emit_released)
+        self.hide()
+        if not still_running:
+            self._emit_released()
+
+    def closeEvent(self, e):
+        self._closing = True
+        if self._auto_close_timer:
+            self._auto_close_timer.stop()
+        still_running = False
+        if hasattr(self, "worker") and self.worker and self.worker.isRunning():
+            self.worker.cancel.set()
+            self._kill_job_procs()
+            if not self.worker.wait(1500):
+                still_running = True
+                self.worker.finished.connect(self._emit_released)
+        if not still_running:
+            self._emit_released()
         super().closeEvent(e)
 
     def reject(self):

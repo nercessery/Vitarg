@@ -32,10 +32,11 @@ GAP_PX = 9.0                       # visual gap between petals
 ROUND = 13.0                       # petal corner rounding
 
 DEFAULT_CONV_FALLBACK = ["mp4", "mp3", "jpg", "png", "webp", "pdf", "wav", "docx", "zip"]
+WHEEL_MODES = ("conv", "tools", "recipes")
 
 
 class Wheel(QWidget):
-    chosen = Signal(str, str, list)        # kind ("conv"/"tools"), id, [paths]
+    chosen = Signal(str, str, list)        # kind ("conv"/"tools"/"recipes"), id, [paths]
 
     def __init__(self, settings):
         super().__init__()
@@ -54,7 +55,7 @@ class Wheel(QWidget):
         self.setAcceptDrops(True)
         self.setMouseTracking(True)
         self.setFixedSize(SIZE, SIZE)
-        self.setToolTip("Click a petal to run · Click center circle (or press Tab) to switch Convert ↔ Tools · Click outside or press Esc to close")
+        self.setToolTip("Click a petal to run · Click center circle (or press Tab) to cycle Convert ↔ Tools ↔ Recipes · Click outside or press Esc to close")
         self.fade = QPropertyAnimation(self, b"windowOpacity", self)
         self.fade.setDuration(130)
         self.fade.setEasingCurve(QEasingCurve.OutCubic)
@@ -64,6 +65,8 @@ class Wheel(QWidget):
         self.pop.setEasingCurve(QEasingCurve.OutBack)
         self._sound = app_dir() / "assets" / "HighlightSound.wav"
         self._linux_player = None
+        self._sound_procs: list[subprocess.Popen] = []
+        self._filter_installed = False
         if sys.platform != "win32":
             for pl in ("pw-play", "paplay", "aplay"):
                 found = shutil.which(pl)
@@ -111,6 +114,13 @@ class Wheel(QWidget):
         if kind == "conv":
             targets = engine.common_targets(paths) if paths else DEFAULT_CONV_FALLBACK
             self.items = [(t, t.upper(), "") for t in targets][:16]
+        elif kind == "recipes":
+            try:
+                from . import recipes
+                recs = recipes.recipes_for(paths, self.settings)
+                self.items = [(r["id"], r["name"], r.get("icon", "compress")) for r in recs][:16]
+            except Exception:
+                self.items = []
         else:
             tool_list = tools.tools_for(paths) if paths else [t for t in tools.TOOLS if not t.multi][:16]
             self.items = [(t.id, t.label, t.id) for t in tool_list][:16]
@@ -118,8 +128,12 @@ class Wheel(QWidget):
         self.update()
 
     def toggle_kind(self):
-        """Switch between Conversion wheel ('conv') and Tools wheel ('tools')."""
-        new_kind = "tools" if self.kind == "conv" else "conv"
+        """Cycle between Conversion ('conv'), Tools ('tools'), and Recipes ('recipes') wheels."""
+        try:
+            idx = WHEEL_MODES.index(self.kind)
+            new_kind = WHEEL_MODES[(idx + 1) % len(WHEEL_MODES)]
+        except ValueError:
+            new_kind = "conv"
         self.set_content(new_kind, self.paths)
         self._play_highlight_sound()
 
@@ -175,20 +189,22 @@ class Wheel(QWidget):
         if 0 <= self.hover < len(self.items):
             return self.items[self.hover][1]
         if self.hover_center:
-            return "TOOLS" if self.kind == "conv" else "CONVERT"
+            return {"conv": "TOOLS", "tools": "RECIPES", "recipes": "CONVERT"}.get(self.kind, "TOOLS")
         if not self.items:
             return "NO OPTIONS"
         if not self.paths:
-            return "CONVERT" if self.kind == "conv" else "TOOLS"
+            return {"conv": "CONVERT", "tools": "TOOLS", "recipes": "RECIPES"}.get(self.kind, "CONVERT")
         if len(self.paths) == 1:
+            if os.path.isdir(self.paths[0]):
+                return "FOLDER"
             return engine.fmt_of(self.paths[0]).upper() or "FILE"
         return f"{len(self.paths)} FILES"
 
     def center_subtext(self) -> str:
         """Secondary label inside the center capsule indicating click-to-switch mode."""
         if 0 <= self.hover < len(self.items):
-            return "CONVERT" if self.kind == "conv" else "TOOL"
-        return "↻ TOOLS" if self.kind == "conv" else "↻ CONVERT"
+            return {"conv": "CONVERT", "tools": "TOOL", "recipes": "RECIPE"}.get(self.kind, "CONVERT")
+        return {"conv": "↻ TOOLS", "tools": "↻ RECIPES", "recipes": "↻ CONVERT"}.get(self.kind, "↻ TOOLS")
 
     # painting --------------------------------------------------------
     def paintEvent(self, e):
@@ -219,7 +235,7 @@ class Wheel(QWidget):
             p.drawPath(path)
             lx, ly = layout["lx"], layout["ly"]
             col = QColor(theme.TEXT)
-            if self.kind == "tools":
+            if self.kind in ("tools", "recipes"):
                 draw_icon(p, self.items[i][2], lx, ly - 13, 28, col)
                 p.setFont(self._font_tool); p.setPen(col)
                 p.drawText(layout["rect_tool"], Qt.AlignCenter | Qt.TextDontClip, self.items[i][1])
@@ -303,8 +319,9 @@ class Wheel(QWidget):
         self._mouse_pressed_initial = down_now
         self._last_outside_down = down_now
         app = QApplication.instance()
-        if app:
+        if app and not self._filter_installed:
             app.installEventFilter(self)
+            self._filter_installed = True
         if not down_now:
             self.activateWindow()
             self.setFocus()
@@ -327,15 +344,32 @@ class Wheel(QWidget):
             self._interactive_timer.start()
         self.raise_()
 
+    def _reap_sound_procs(self, terminate: bool = False):
+        alive = []
+        for proc in self._sound_procs:
+            if terminate and proc.poll() is None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+            if proc.poll() is None:
+                alive.append(proc)
+        self._sound_procs = alive
+
+    def _uninstall_filter(self):
+        if self._filter_installed:
+            app = QApplication.instance()
+            if app:
+                try:
+                    app.removeEventFilter(self)
+                except Exception:
+                    pass
+            self._filter_installed = False
+
     def dismiss(self):
         if hasattr(self, "_interactive_timer") and self._interactive_timer.isActive():
             self._interactive_timer.stop()
-        app = QApplication.instance()
-        if app:
-            try:
-                app.removeEventFilter(self)
-            except Exception:
-                pass
+        self._uninstall_filter()
         self.fade.stop()
         self.pop.stop()
         self.setWindowOpacity(0.0)
@@ -349,6 +383,8 @@ class Wheel(QWidget):
                 winsound.PlaySound(None, winsound.SND_PURGE)
             except Exception:
                 pass
+        else:
+            self._reap_sound_procs(terminate=True)
 
     def eventFilter(self, watched, event):
         if self.isVisible():
@@ -360,8 +396,9 @@ class Wheel(QWidget):
                     self.toggle_kind()
                     return True
             if event.type() in (QEvent.MouseButtonPress, QEvent.MouseButtonDblClick):
-                if watched is not self and not self.isAncestorOf(watched):
-                    self.dismiss()
+                if watched is not self and watched is not self.windowHandle():
+                    if not (isinstance(watched, QWidget) and self.isAncestorOf(watched)):
+                        self.dismiss()
         return super().eventFilter(watched, event)
 
     def _poll_interactive(self):
@@ -389,7 +426,12 @@ class Wheel(QWidget):
         # 3. Detect a new mouse press outside the wheel ring (dist > R_RING)
         if button_down and not self._last_outside_down:
             self._last_outside_down = True
+            if self.underMouse():
+                # Local mousePressEvent handles clicks inside the widget bounds (including Wayland)
+                return
             gx, gy = keys.cursor_pos()
+            if gx == 0 and gy == 0:
+                return
             c = self.geometry().center()
             dist = math.hypot(gx - c.x(), gy - c.y())
             if dist > R_RING:
@@ -463,6 +505,9 @@ class Wheel(QWidget):
             super().keyPressEvent(e)
 
     def hideEvent(self, e):
+        if hasattr(self, "_interactive_timer") and self._interactive_timer.isActive():
+            self._interactive_timer.stop()
+        self._uninstall_filter()
         self.hover = -1
         self.hover_center = False
         if sys.platform == "win32":
@@ -471,6 +516,8 @@ class Wheel(QWidget):
                 winsound.PlaySound(None, winsound.SND_PURGE)
             except Exception:
                 pass
+        else:
+            self._reap_sound_procs(terminate=True)
         super().hideEvent(e)
 
     # OLE / XDND drag & drop ------------------------------------------
@@ -479,7 +526,7 @@ class Wheel(QWidget):
         md = event.mimeData()
         if not md.hasUrls():
             return []
-        return [u.toLocalFile() for u in md.urls() if u.isLocalFile() and os.path.isfile(u.toLocalFile())]
+        return [u.toLocalFile() for u in md.urls() if u.isLocalFile() and os.path.exists(u.toLocalFile())]
 
     def _hit(self, pos) -> int:
         if not self.items:
@@ -501,12 +548,15 @@ class Wheel(QWidget):
             except Exception:
                 pass
         elif sys.platform != "win32" and self._sound.exists() and self._linux_player:
+            self._reap_sound_procs(terminate=False)
             try:
-                subprocess.Popen(
+                proc = subprocess.Popen(
                     [self._linux_player, str(self._sound)],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
+                    env=engine.clean_subprocess_env(),
                 )
+                self._sound_procs.append(proc)
             except Exception:
                 pass
 

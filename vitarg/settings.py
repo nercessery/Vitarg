@@ -1,6 +1,6 @@
 """Persistent settings + trigger (hotkey) configuration and conflict detection."""
 from __future__ import annotations
-import json, os, sys
+import json, os, sys, threading
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
 
@@ -100,6 +100,10 @@ class Settings:
     prompt_rename: bool = True           # prompt to review/edit file name before running
     context_menu: bool = True            # Windows Explorer / Linux context menu integration
     cpu_mode: str = "eco"                # "eco" (max 40-50% CPU for smooth PC & gaming) | "full" (100% CPU)
+    hw_accel: bool = True                # use GPU hardware acceleration for video encoding when available
+    drop_target_pos: list = field(default_factory=list)   # saved [x, y] position for Floating Drop Target
+    drop_target_docked: bool = False     # dock Floating Drop Target to nearest horizontal screen edge
+    recipes: list = field(default_factory=list)           # user-defined custom one-drop recipe dicts
 
     # ---- persistence -------------------------------------------------
     @staticmethod
@@ -107,7 +111,7 @@ class Settings:
         if sys.platform == "win32":
             base = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
         else:
-            base = os.environ.get("XDG_CONFIG_HOME") or os.environ.get("APPDATA") or str(Path.home() / ".config")
+            base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
         return Path(base) / "Vitarg" / "settings.json"
 
     @classmethod
@@ -123,6 +127,9 @@ class Settings:
             pass
         slots = [x if isinstance(x, dict) else {} for x in s.appearance_slots][:3]
         s.appearance_slots = slots + [{}] * (3 - len(slots))
+        if not (isinstance(s.drop_target_pos, list) and len(s.drop_target_pos) == 2 and all(isinstance(v, int) and not isinstance(v, bool) for v in s.drop_target_pos)):
+            s.drop_target_pos = []
+        s.recipes = [r for r in s.recipes if isinstance(r, dict)] if isinstance(s.recipes, list) else []
         s.conv_trigger = normalize(s.conv_trigger) or list(DEFAULT_CONV)
         s.tools_trigger = normalize(s.tools_trigger) or list(DEFAULT_TOOLS)
         if validate(s.conv_trigger, s.tools_trigger)[0]:      # corrupted/conflicting file
@@ -132,7 +139,7 @@ class Settings:
     def save(self) -> None:
         p = self.path()
         p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_suffix(".tmp")
+        tmp = p.parent / f".settings.{os.getpid()}.{threading.get_ident()}.tmp"
         tmp.write_text(json.dumps(asdict(self), indent=2), encoding="utf-8")
         os.replace(tmp, p)
 
@@ -184,7 +191,7 @@ def _get_linux_desktop_exec(extra_args: str = "") -> str:
 
     escaped_tokens = []
     for tok in tokens:
-        esc = tok.replace('\\', '\\\\').replace('"', '\\"').replace('$', '\\$').replace('`', '\\`')
+        esc = tok.replace('\\', '\\\\').replace('"', '\\"').replace('$', '\\$').replace('`', '\\`').replace('%', '%%')
         if any(c in esc for c in " \t\n\"'()[]{}*?~<>|;&=$`"):
             escaped_tokens.append(f'"{esc}"')
         else:
@@ -196,11 +203,39 @@ def _get_linux_desktop_exec(extra_args: str = "") -> str:
     return cmd
 
 
+def _get_linux_desktop_dir() -> Path:
+    """Resolve the user's Desktop directory via XDG user-dirs.dirs, falling back to ~/Desktop."""
+    home = Path.home()
+    cfg = Path(os.environ.get("XDG_CONFIG_HOME") or (home / ".config")) / "user-dirs.dirs"
+    if cfg.is_file():
+        try:
+            for line in cfg.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = line.strip()
+                if line.startswith("XDG_DESKTOP_DIR="):
+                    val = line.split("=", 1)[1].strip().strip('"').strip("'")
+                    val = val.replace("$HOME", str(home)).replace("${HOME}", str(home))
+                    p = Path(val)
+                    if p.is_dir():
+                        return p
+        except OSError:
+            pass
+    for cand in (home / "Desktop", home / "Masaüstü"):
+        if cand.is_dir():
+            return cand
+    return home / "Desktop"
+
+
 def _get_linux_icon_str() -> str:
-    app_root = Path(__file__).resolve().parent.parent
-    icon_p = app_root / "assets" / "vitarg.png"
-    if icon_p.exists():
-        return str(icon_p)
+    candidates = []
+    if getattr(sys, "frozen", False):
+        candidates.append(Path(sys.executable).resolve().parent / "assets" / "vitarg.png")
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            candidates.append(Path(meipass) / "assets" / "vitarg.png")
+    candidates.append(Path(__file__).resolve().parent.parent / "assets" / "vitarg.png")
+    for icon_p in candidates:
+        if icon_p.is_file():
+            return str(icon_p)
     return "vitarg"
 
 
@@ -236,10 +271,11 @@ def set_launch_at_login(enabled: bool) -> None:
                 f"Exec={exec_cmd}\n"
                 f"Icon={icon_arg}\n"
                 "Terminal=false\n"
+                "StartupWMClass=Vitarg\n"
                 "Categories=Utility;\n"
                 "X-GNOME-Autostart-enabled=true\n"
             )
-            desktop_file.write_text(content, encoding="utf-8")
+            desktop_file.write_text(content, encoding="utf-8", newline="\n")
             try:
                 desktop_file.chmod(0o755)
             except OSError:
@@ -289,14 +325,15 @@ def create_desktop_shortcut() -> bool:
                 f"Exec={exec_cmd}\n"
                 f"Icon={icon_arg}\n"
                 "Terminal=false\n"
+                "StartupWMClass=Vitarg\n"
                 "Categories=Utility;AudioVideo;Graphics;\n"
                 f"MimeType={mime_types}\n"
             )
             created = False
-            desktop_dir = Path.home() / "Desktop"
+            desktop_dir = _get_linux_desktop_dir()
             if desktop_dir.exists():
                 desk_file = desktop_dir / "vitarg.desktop"
-                desk_file.write_text(content, encoding="utf-8")
+                desk_file.write_text(content, encoding="utf-8", newline="\n")
                 try:
                     desk_file.chmod(0o755)
                 except OSError:
@@ -306,7 +343,7 @@ def create_desktop_shortcut() -> bool:
             apps_dir = data_home / "applications"
             apps_dir.mkdir(parents=True, exist_ok=True)
             app_file = apps_dir / "vitarg.desktop"
-            app_file.write_text(content, encoding="utf-8")
+            app_file.write_text(content, encoding="utf-8", newline="\n")
             try:
                 app_file.chmod(0o755)
             except OSError:
@@ -362,14 +399,16 @@ def set_context_menu(enabled: bool) -> bool:
             desktop_tools_exec = _get_linux_desktop_exec("--tools %F")
             icon_arg = _get_linux_icon_str()
 
+            data_home = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))
+            config_home = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
             script_dirs = [
-                Path.home() / ".local" / "share" / "nautilus" / "scripts",
-                Path.home() / ".local" / "share" / "nemo" / "scripts",
-                Path.home() / ".config" / "caja" / "scripts",
+                data_home / "nautilus" / "scripts",
+                data_home / "nemo" / "scripts",
+                config_home / "caja" / "scripts",
             ]
             kde_dirs = [
-                Path.home() / ".local" / "share" / "kio" / "servicemenus",
-                Path.home() / ".local" / "share" / "kservices5" / "ServiceMenus",
+                data_home / "kio" / "servicemenus",
+                data_home / "kservices5" / "ServiceMenus",
             ]
 
             script_content = (
@@ -381,10 +420,11 @@ def set_context_menu(enabled: bool) -> bool:
                 '        [ -e "$f" ] && files+=("$f")\n'
                 "    done\n"
                 "fi\n"
-                'if [ "${#files[@]}" -eq 0 ] && [ -n "$NAUTILUS_SCRIPT_SELECTED_FILE_PATHS" ]; then\n'
+                'selected_paths="${NAUTILUS_SCRIPT_SELECTED_FILE_PATHS:-${NEMO_SCRIPT_SELECTED_FILE_PATHS:-${CAJA_SCRIPT_SELECTED_FILE_PATHS:-}}}"\n'
+                'if [ "${#files[@]}" -eq 0 ] && [ -n "$selected_paths" ]; then\n'
                 "    while IFS= read -r f; do\n"
                 '        [ -n "$f" ] && [ -e "$f" ] && files+=("$f")\n'
-                '    done <<< "$NAUTILUS_SCRIPT_SELECTED_FILE_PATHS"\n'
+                '    done <<< "$selected_paths"\n'
                 "fi\n"
                 "\n"
                 f'exec {shell_cmd} "${{files[@]}}"\n'
@@ -414,7 +454,7 @@ def set_context_menu(enabled: bool) -> bool:
                     try:
                         sdir.mkdir(parents=True, exist_ok=True)
                         spath = sdir / "Convert with Vitarg"
-                        spath.write_text(script_content, encoding="utf-8")
+                        spath.write_text(script_content, encoding="utf-8", newline="\n")
                         try:
                             spath.chmod(0o755)
                         except OSError:
@@ -426,7 +466,7 @@ def set_context_menu(enabled: bool) -> bool:
                     try:
                         kdir.mkdir(parents=True, exist_ok=True)
                         kpath = kdir / "vitarg.desktop"
-                        kpath.write_text(kde_content, encoding="utf-8")
+                        kpath.write_text(kde_content, encoding="utf-8", newline="\n")
                         try:
                             kpath.chmod(0o755)
                         except OSError:

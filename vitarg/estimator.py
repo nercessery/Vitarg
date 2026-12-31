@@ -55,16 +55,19 @@ def estimate_conversion(src: str | Path, target: str, settings=None) -> dict:
             elif tgt in ("bmp", "tiff"):
                 factor = 1.5
                 quality = "Uncompressed"
-        elif src_fmt in ("jpg", "jpeg", "webp"):
+        elif src_fmt in ("jpg", "jpeg", "webp", "heic"):
             if tgt in ("png", "bmp", "tiff"):
-                factor = 2.5   # Decompressing JPEG to PNG often inflates file size
+                factor = 2.5   # Decompressing lossy image to PNG often inflates file size
                 quality = "Lossless RGB"
             elif tgt == "webp" and src_fmt != "webp":
                 factor = 0.75
                 quality = "High Quality WebP"
-            elif tgt in ("jpg", "jpeg") and src_fmt == "webp":
+            elif tgt in ("jpg", "jpeg") and src_fmt != "jpg":
                 factor = 1.2
                 quality = "High JPEG"
+            elif tgt == "heic" and src_fmt != "heic":
+                factor = 0.65
+                quality = "High Efficiency HEIC"
             elif tgt == "pdf":
                 factor = 1.02
                 quality = "Embedded PDF"
@@ -76,14 +79,20 @@ def estimate_conversion(src: str | Path, target: str, settings=None) -> dict:
         except Exception:
             dur = 0.0
 
+        abr_k = getattr(settings, "audio_bitrate_k", 192) if settings is not None else 192
+        audio_bps = max(32, int(abr_k)) * 125  # kbps -> bytes/sec
         if tgt == "mp3":
-            # MP3 ~ 192 kbps = 24 KB/s
-            est_bytes = max(10_000, int(dur * 24_000)) if dur > 0 else int(src_size * 0.25)
+            est_bytes = max(10_000, int(dur * audio_bps)) if dur > 0 else int(src_size * 0.25)
             factor = est_bytes / max(1, src_size)
-            quality = "192 kbps Stereo"
-        elif tgt in ("wav", "flac"):
-            # Lossless audio ~ 1.4 Mbps = 175 KB/s
-            est_bytes = max(20_000, int(dur * 175_000)) if dur > 0 else int(src_size * 1.5)
+            quality = f"{abr_k} kbps Stereo"
+        elif tgt in ("m4a", "aac", "ogg", "opus", "wma", "ac3"):
+            est_bytes = max(10_000, int(dur * audio_bps)) if dur > 0 else int(src_size * 0.22)
+            factor = est_bytes / max(1, src_size)
+            quality = f"{abr_k} kbps {tgt.upper()}"
+        elif tgt in ("wav", "flac", "aiff", "alac"):
+            # Lossless audio ~ 1.4 Mbps = 175 KB/s (compressed lossless ~105 KB/s)
+            bps = 105_000 if tgt in ("flac", "alac") else 175_000
+            est_bytes = max(20_000, int(dur * bps)) if dur > 0 else int(src_size * 1.5)
             factor = est_bytes / max(1, src_size)
             quality = "Lossless Audio"
         elif tgt in ("mp4", "mkv", "mov"):
@@ -91,6 +100,10 @@ def estimate_conversion(src: str | Path, target: str, settings=None) -> dict:
             est_bytes = max(50_000, int(dur * 250_000)) if dur > 0 else int(src_size * 0.7)
             factor = est_bytes / max(1, src_size)
             quality = "H.264 / AAC (CRF 23)"
+        elif tgt == "avi":
+            est_bytes = max(50_000, int(dur * 300_000)) if dur > 0 else int(src_size * 0.9)
+            factor = est_bytes / max(1, src_size)
+            quality = "MPEG-4 / MP3"
         elif tgt == "webm":
             factor = 0.65
             quality = "VP9 / Opus"

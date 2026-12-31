@@ -9,6 +9,8 @@ def fit_ratio(rect, ratio, bounds):
         return rect
     l, t, r, b = rect
     cx, cy, w, h = (l + r) / 2, (t + b) / 2, r - l, b - t
+    if w <= 0 or h <= 0:
+        return rect
     if w / h > ratio:
         w = h * ratio
     else:
@@ -63,12 +65,12 @@ def resize(rect, handle, pos, ratio, bounds):
     if handle in ("l", "r"):
         w = max((x - l) if handle == "r" else (r - x), MIN)
         h = w / ratio
-        s = min(1.0, 2 * min(cy - bt, bb - cy) / h)
+        s = min(1.0, 2 * min(cy - bt, bb - cy) / max(1e-9, h))
         w, h = w * s, h * s
         return (l, cy - h / 2, l + w, cy + h / 2) if handle == "r" else (r - w, cy - h / 2, r, cy + h / 2)
     h = max((y - t) if handle == "b" else (b - y), MIN)
     w = h * ratio
-    s = min(1.0, 2 * min(cx - bl, br - cx) / w)
+    s = min(1.0, 2 * min(cx - bl, br - cx) / max(1e-9, w))
     w, h = w * s, h * s
     return (cx - w / 2, t, cx + w / 2, t + h) if handle == "b" else (cx - w / 2, b - h, cx + w / 2, b)
 
@@ -85,7 +87,7 @@ def set_size(rect, w, h, ratio, bounds, changed):
         w = h * ratio if ratio else (rect[2] - rect[0])
     w, h = min(w, br - bl), min(h, bb - bt)
     if ratio:
-        s = min(1.0, (br - bl) / w, (bb - bt) / h)
+        s = min(1.0, (br - bl) / max(1e-9, w), (bb - bt) / max(1e-9, h))
         w, h = w * s, h * s
     l = min(max(l, bl), br - w)
     t = min(max(t, bt), bb - h)

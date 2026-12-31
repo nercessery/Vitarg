@@ -65,21 +65,28 @@ def download_file(url: str, dest_path: Path, target_platform: str = "linux") -> 
             raise RuntimeError(f"Refusing to download Windows executable for Linux target: {url}")
     log(f"Downloading: {url} -> {dest_path.name}")
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=120) as resp, open(dest_path, "wb") as out:
-        total = int(resp.headers.get("Content-Length", 0))
-        downloaded = 0
-        last_pct = -1
-        while True:
-            chunk = resp.read(1024 * 512)
-            if not chunk:
-                break
-            out.write(chunk)
-            downloaded += len(chunk)
-            if total > 0:
-                pct = int((downloaded / total) * 100)
-                if pct != last_pct and pct % 25 == 0:
-                    log(f"  ... {pct}% ({downloaded // (1024*1024)} MB / {total // (1024*1024)} MB)")
-                    last_pct = pct
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp, open(dest_path, "wb") as out:
+            total = int(resp.headers.get("Content-Length", 0))
+            downloaded = 0
+            last_pct = -1
+            while True:
+                chunk = resp.read(1024 * 512)
+                if not chunk:
+                    break
+                out.write(chunk)
+                downloaded += len(chunk)
+                if total > 0:
+                    pct = int((downloaded / total) * 100)
+                    if pct != last_pct and pct % 25 == 0:
+                        log(f"  ... {pct}% ({downloaded // (1024*1024)} MB / {total // (1024*1024)} MB)")
+                        last_pct = pct
+    except Exception:
+        try:
+            dest_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def make_executable(p: Path) -> None:
@@ -167,14 +174,25 @@ def fetch_linux_tools(tools_dir: Path, tmp_dir: Path) -> None:
                         if base in ("ffmpeg", "ffprobe") and member.size > 100_000:
                             f_obj = tf.extractfile(member)
                             if f_obj:
-                                target = tools_dir / base
-                                target.write_bytes(f_obj.read())
-                                make_executable(target)
-                                log(f"Extracted {base} -> {target}")
+                                tmp_bin = tools_dir / f".tmp_{base}_{os.getpid()}"
+                                try:
+                                    with f_obj, open(tmp_bin, "wb") as out_f:
+                                        shutil.copyfileobj(f_obj, out_f, length=1024 * 512)
+                                    if is_valid_linux_binary(tmp_bin):
+                                        target = tools_dir / base
+                                        os.replace(tmp_bin, target)
+                                        make_executable(target)
+                                        log(f"Extracted {base} -> {target}")
+                                    else:
+                                        tmp_bin.unlink(missing_ok=True)
+                                except Exception:
+                                    tmp_bin.unlink(missing_ok=True)
+                                    raise
                         elif "LICENSE" in base or "GPL" in base:
                             f_obj = tf.extractfile(member)
                             if f_obj:
-                                (lic_dir / "FFmpeg-LICENSE.txt").write_bytes(f_obj.read())
+                                with f_obj:
+                                    (lic_dir / "FFmpeg-LICENSE.txt").write_bytes(f_obj.read())
                 if is_valid_linux_binary(ffmpeg_bin) and is_valid_linux_binary(ffprobe_bin):
                     success = True
                     break
@@ -209,8 +227,8 @@ def fetch_linux_tools(tools_dir: Path, tmp_dir: Path) -> None:
             log(f"GitHub API query failed for Pandoc: {e}")
 
         pandoc_urls.extend([
-            f"https://github.com/jgm/pandoc/releases/download/3.14/pandoc-3.14-linux-{arch}.tar.gz",
             f"https://github.com/jgm/pandoc/releases/download/3.6.4/pandoc-3.6.4-linux-{arch}.tar.gz",
+            f"https://github.com/jgm/pandoc/releases/download/3.6.3/pandoc-3.6.3-linux-{arch}.tar.gz",
         ])
 
         seen = set()
@@ -230,13 +248,24 @@ def fetch_linux_tools(tools_dir: Path, tmp_dir: Path) -> None:
                         if base == "pandoc" and member.size > 100_000:
                             f_obj = tf.extractfile(member)
                             if f_obj:
-                                pandoc_bin.write_bytes(f_obj.read())
-                                make_executable(pandoc_bin)
-                                log(f"Extracted pandoc -> {pandoc_bin}")
+                                tmp_bin = tools_dir / f".tmp_pandoc_{os.getpid()}"
+                                try:
+                                    with f_obj, open(tmp_bin, "wb") as out_f:
+                                        shutil.copyfileobj(f_obj, out_f, length=1024 * 512)
+                                    if is_valid_linux_binary(tmp_bin):
+                                        os.replace(tmp_bin, pandoc_bin)
+                                        make_executable(pandoc_bin)
+                                        log(f"Extracted pandoc -> {pandoc_bin}")
+                                    else:
+                                        tmp_bin.unlink(missing_ok=True)
+                                except Exception:
+                                    tmp_bin.unlink(missing_ok=True)
+                                    raise
                         elif "COPYING" in base or "LICENSE" in base:
                             f_obj = tf.extractfile(member)
                             if f_obj:
-                                (lic_dir / "Pandoc-COPYING.txt").write_bytes(f_obj.read())
+                                with f_obj:
+                                    (lic_dir / "Pandoc-COPYING.txt").write_bytes(f_obj.read())
                 if is_valid_linux_binary(pandoc_bin):
                     break
             except Exception as e:
@@ -279,17 +308,41 @@ def fetch_windows_tools(tools_dir: Path, tmp_dir: Path) -> None:
 
     if not pandoc_bin.exists():
         zip_path = tmp_dir / "pandoc-win.zip"
-        url = "https://github.com/jgm/pandoc/releases/download/3.14/pandoc-3.14-windows-x86_64.zip"
-        download_file(url, zip_path, target_platform="windows")
-        log("Extracting Windows Pandoc...")
-        with zipfile.ZipFile(zip_path, "r") as zf:
-            for item in zf.namelist():
-                base = os.path.basename(item)
-                if base == "pandoc.exe":
-                    pandoc_bin.write_bytes(zf.read(item))
-                    log(f"Extracted pandoc.exe -> {pandoc_bin}")
-                elif "COPYING" in base or "LICENSE" in base:
-                    (lic_dir / "Pandoc-COPYING.txt").write_bytes(zf.read(item))
+        win_pandoc_urls = []
+        try:
+            req = urllib.request.Request(
+                "https://api.github.com/repos/jgm/pandoc/releases/latest",
+                headers={"User-Agent": USER_AGENT, "Accept": "application/vnd.github+json"},
+            )
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                for a in data.get("assets", []):
+                    name = a.get("name", "").lower()
+                    if "windows-x86_64" in name and name.endswith(".zip"):
+                        dl_url = a.get("browser_download_url")
+                        if dl_url:
+                            win_pandoc_urls.append(dl_url)
+                            break
+        except Exception as e:
+            log(f"GitHub API query failed for Windows Pandoc: {e}")
+        win_pandoc_urls.append("https://github.com/jgm/pandoc/releases/download/3.6.4/pandoc-3.6.4-windows-x86_64.zip")
+
+        for url in win_pandoc_urls:
+            try:
+                download_file(url, zip_path, target_platform="windows")
+                log("Extracting Windows Pandoc...")
+                with zipfile.ZipFile(zip_path, "r") as zf:
+                    for item in zf.namelist():
+                        base = os.path.basename(item)
+                        if base == "pandoc.exe":
+                            pandoc_bin.write_bytes(zf.read(item))
+                            log(f"Extracted pandoc.exe -> {pandoc_bin}")
+                        elif "COPYING" in base or "LICENSE" in base:
+                            (lic_dir / "Pandoc-COPYING.txt").write_bytes(zf.read(item))
+                if pandoc_bin.exists() and pandoc_bin.stat().st_size > 0:
+                    break
+            except Exception as e:
+                log(f"Failed to fetch Windows Pandoc from {url}: {e}")
 
     for name in ("ffmpeg.exe", "ffprobe.exe", "pandoc.exe"):
         p = tools_dir / name

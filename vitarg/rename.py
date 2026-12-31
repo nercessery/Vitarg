@@ -4,6 +4,21 @@ import datetime, re
 from pathlib import Path
 
 
+_WIN_RESERVED = {
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+
+_KNOWN_EXTS = {
+    ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff", ".tif", ".ico", ".heic", ".svg",
+    ".pdf", ".docx", ".txt", ".html", ".htm", ".md",
+    ".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v", ".wmv", ".flv",
+    ".mp3", ".wav", ".flac", ".aac", ".ogg", ".m4a", ".opus", ".wma", ".aiff", ".ac3", ".alac", ".amr",
+    ".zip", ".7z", ".tar", ".gz", ".tgz",
+}
+
+
 def format_rename(original_path: str | Path, pattern_or_name: str, ext: str, index: int = 1) -> str:
     """Generate a clean new filename based on a pattern or custom name."""
     orig = Path(original_path)
@@ -23,10 +38,7 @@ def format_rename(original_path: str | Path, pattern_or_name: str, ext: str, ind
     # If user typed an existing or conflicting extension, strip it (e.g. photo.png when converting to .jpg)
     p_path = Path(p)
     if p_path.suffix and p_path.suffix.lower() != clean_ext.lower():
-        known_exts = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff", ".ico",
-                      ".pdf", ".docx", ".txt", ".mp4", ".mkv", ".mov", ".avi", ".mp3",
-                      ".wav", ".flac", ".zip", ".7z", ".tar", ".gz"}
-        if p_path.suffix.lower() in known_exts:
+        if p_path.suffix.lower() in _KNOWN_EXTS:
             p = p_path.stem
 
     # Replace template variables if present
@@ -44,11 +56,13 @@ def format_rename(original_path: str | Path, pattern_or_name: str, ext: str, ind
         else:
             name = p
 
-    # Sanitize invalid Windows filename characters: \ / : * ? " < > |
-    name = re.sub(r'[\\/*?:"<>|]', "", name).strip()
+    # Sanitize control chars and invalid Windows filename characters: \ / : * ? " < > |
+    name = re.sub(r'[\x00-\x1f\\/*?:"<>|]', "", name).strip()
     name = name.rstrip(". ")
     if not name:
         name = stem
+    if name.split(".")[0].upper() in _WIN_RESERVED:
+        name = f"{name}_"
 
     if clean_ext and not name.lower().endswith(clean_ext.lower()):
         name = f"{name}{clean_ext}"
@@ -67,7 +81,12 @@ def apply_custom_rename(created_paths: list[str], custom_name: str, start_index:
             new_paths.append(p_str)
             continue
 
-        ext = ".tar.gz" if p.name.lower().endswith(".tar.gz") else p.suffix
+        if p.is_dir():
+            ext = ""
+        elif p.name.lower().endswith(".tar.gz"):
+            ext = ".tar.gz"
+        else:
+            ext = p.suffix
         new_name = format_rename(p, custom_name, ext, index=i)
         target = p.parent / new_name
 

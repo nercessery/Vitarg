@@ -20,7 +20,7 @@ def hit_test(n: int, dx: float, dy: float, r_inner: float, r_outer: float) -> in
     if r < r_inner or r > r_outer:
         return -1
     a = angle_of(dx, dy)
-    return int(((a + 180.0 / n) % 360.0) // (360.0 / n))
+    return min(n - 1, int(((a + 180.0 / n) % 360.0) // (360.0 / n)))
 
 
 def label_pos(i: int, n: int, r_mid: float):

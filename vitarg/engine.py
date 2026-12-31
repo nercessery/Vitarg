@@ -65,7 +65,7 @@ def _is_valid_tool_binary(p: Path) -> bool:
                 head = f.read(4)
             if head[:2] == b"MZ":
                 return False
-            if head != b"\x7fELF" and head[:2] != b"#!":
+            if sys.platform.startswith("linux") and head != b"\x7fELF" and head[:2] != b"#!":
                 return False
         except OSError:
             return False
@@ -73,7 +73,7 @@ def _is_valid_tool_binary(p: Path) -> bool:
 
 
 def find_tool(name: str) -> Optional[str]:
-    # On Windows, look for .exe; on Linux/macOS strictly look for extensionless Unix ELF binary
+    # On Windows, look for .exe; on Linux/macOS strictly look for extensionless Unix binary
     clean_name = name
     if sys.platform != "win32":
         for ext in WINDOWS_EXTS:
@@ -91,27 +91,11 @@ def find_tool(name: str) -> Optional[str]:
         app_dir(),
     ]
     if sys.platform != "win32":
+        xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
+        if xdg_data:
+            tool_dirs.append(Path(xdg_data) / "vitarg" / "tools")
         tool_dirs.append(Path.home() / ".local" / "share" / "vitarg" / "tools")
         tool_dirs.append(Path.home() / ".vitarg" / "tools")
-
-    # On Linux, purge any stray .exe or Windows PE files sitting in local tools/ folders
-    if sys.platform != "win32":
-        for td in tool_dirs:
-            if td.name == "tools" and td.is_dir():
-                try:
-                    for item in td.iterdir():
-                        if item.is_file() and (item.suffix.lower() in WINDOWS_EXTS or not _is_valid_tool_binary(item)):
-                            if item.suffix.lower() in WINDOWS_EXTS:
-                                item.unlink(missing_ok=True)
-                            else:
-                                try:
-                                    with open(item, "rb") as f:
-                                        if f.read(2) == b"MZ":
-                                            item.unlink(missing_ok=True)
-                                except OSError:
-                                    pass
-                except OSError:
-                    pass
 
     candidates = [td / exe for td in tool_dirs]
 
@@ -242,12 +226,20 @@ def targets_for_format(fmt: str) -> list[str]:
 
 
 def common_targets(paths) -> list[str]:
-    lists = [targets_for_format(fmt_of(p)) for p in paths]
-    if not lists or any(not l for l in lists):
+    plist = [Path(p) for p in paths]
+    if not plist:
         return []
-    # Mixed families (image + audio ...) share nothing; same family intersects.
-    out = [t for t in lists[0] if all(t in l for l in lists[1:])]
-    return out
+    if any(p.is_dir() for p in plist):
+        return [x for x in ARCHIVES if x != "7z" or _has_py7zr()]
+    lists = [targets_for_format(fmt_of(p)) for p in plist]
+    if all(lists):
+        out = [t for t in lists[0] if all(t in l for l in lists[1:])]
+        if out:
+            return out
+    # Mixed families (image + audio ...) or multiple files with no common format: offer archiving.
+    if len(plist) > 1:
+        return ["zip", "7z"] if _has_py7zr() else ["zip"]
+    return []
 
 
 def _has_py7zr() -> bool:
@@ -326,6 +318,7 @@ class Workspace:
 
 # ------------------------------------------------------------------ ffmpeg
 _PROBE_CACHE: OrderedDict = OrderedDict()
+_PROBE_LOCK = threading.Lock()
 _MAX_PROBE_CACHE = 500
 
 
@@ -334,25 +327,35 @@ def probe(path) -> dict:
     p = Path(path)
     try:
         st = p.stat()
-        cache_key = (str(p.resolve()), st.st_mtime, st.st_size)
-        if cache_key in _PROBE_CACHE:
-            _PROBE_CACHE.move_to_end(cache_key)
-            return _PROBE_CACHE[cache_key].copy()
+        cache_key = (str(p.resolve()), st.st_mtime_ns, st.st_size)
+        with _PROBE_LOCK:
+            if cache_key in _PROBE_CACHE:
+                _PROBE_CACHE.move_to_end(cache_key)
+                return _PROBE_CACHE[cache_key].copy()
     except OSError:
         cache_key = None
 
     import json
     ffprobe = need_tool("ffprobe")
-    r = subprocess.run([ffprobe, "-v", "error", "-show_entries", "format=duration:stream=codec_type,width,height",
-                        "-of", "json", str(path)], capture_output=True, text=True,
-                       encoding="utf-8", errors="replace", creationflags=NOWIN, timeout=15)
+    try:
+        r = subprocess.run([ffprobe, "-v", "error", "-show_entries", "format=duration:stream=codec_type,width,height",
+                            "-of", "json", str(path)], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", creationflags=NOWIN,
+                           env=clean_subprocess_env(), timeout=15)
+    except subprocess.TimeoutExpired:
+        raise ConversionError("Timed out while reading media file metadata.")
+    except OSError as e:
+        raise ConversionError(f"Failed to run ffprobe: {e}")
     if r.returncode != 0:
         raise ConversionError(f"Unreadable media file: {r.stderr.strip()[-300:]}")
-    d = json.loads(r.stdout or "{}")
+    try:
+        d = json.loads(r.stdout or "{}")
+    except json.JSONDecodeError:
+        raise ConversionError("Unreadable media file: invalid ffprobe output.")
     kinds = {s.get("codec_type") for s in d.get("streams", [])}
     try:
         dur = float(d.get("format", {}).get("duration") or 0)
-    except ValueError:
+    except (ValueError, TypeError):
         dur = 0.0
 
     w, h = 0, 0
@@ -364,15 +367,78 @@ def probe(path) -> dict:
 
     res = {"duration": dur, "video": "video" in kinds, "audio": "audio" in kinds, "width": w, "height": h}
     if cache_key:
-        _PROBE_CACHE[cache_key] = res
-        if len(_PROBE_CACHE) > _MAX_PROBE_CACHE:
-            _PROBE_CACHE.popitem(last=False)
+        with _PROBE_LOCK:
+            _PROBE_CACHE[cache_key] = res
+            _PROBE_CACHE.move_to_end(cache_key)
+            if len(_PROBE_CACHE) > _MAX_PROBE_CACHE:
+                _PROBE_CACHE.popitem(last=False)
     return res.copy()
 
 
 _CPU_MODE: str = "eco"
 _ACTIVE_PROCESSES: set[subprocess.Popen] = set()
+_JOB_PROCESSES: dict[str, set[subprocess.Popen]] = {}
 _PROCESS_LOCK = threading.Lock()
+_HW_ENCODER_CACHE: Optional[tuple[bool, Optional[str]]] = None
+_HW_ENCODER_LOCK = threading.Lock()
+
+
+def detect_hw_encoder() -> Optional[str]:
+    """Probe FFmpeg once per session for a working H.264 hardware encoder."""
+    global _HW_ENCODER_CACHE
+    with _HW_ENCODER_LOCK:
+        if _HW_ENCODER_CACHE is not None:
+            return _HW_ENCODER_CACHE[1]
+
+    ffmpeg = find_tool("ffmpeg")
+    if not ffmpeg:
+        return None
+
+    env = clean_subprocess_env()
+    try:
+        r = subprocess.run([ffmpeg, "-hide_banner", "-encoders"], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", creationflags=NOWIN, env=env, timeout=8)
+        enc_out = r.stdout or ""
+    except Exception:
+        with _HW_ENCODER_LOCK:
+            _HW_ENCODER_CACHE = (True, None)
+        return None
+
+    if sys.platform == "win32":
+        candidates = ("h264_nvenc", "h264_qsv", "h264_amf")
+    elif sys.platform.startswith("linux"):
+        candidates = ("h264_nvenc", "h264_vaapi")
+    elif sys.platform == "darwin":
+        candidates = ("h264_videotoolbox",)
+    else:
+        candidates = ()
+
+    null_sink = "NUL" if sys.platform == "win32" else "/dev/null"
+    found: Optional[str] = None
+    for enc in candidates:
+        if enc not in enc_out:
+            continue
+        if enc == "h264_vaapi":
+            if not Path("/dev/dri/renderD128").exists():
+                continue
+            cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-vaapi_device", "/dev/dri/renderD128",
+                   "-f", "lavfi", "-i", "color=c=black:s=128x128:d=0.1", "-frames:v", "1",
+                   "-vf", "format=nv12,hwupload", "-c:v", enc, "-f", "null", null_sink]
+        else:
+            cmd = [ffmpeg, "-hide_banner", "-loglevel", "error",
+                   "-f", "lavfi", "-i", "color=c=black:s=128x128:d=0.1", "-frames:v", "1",
+                   "-c:v", enc, "-f", "null", null_sink]
+        try:
+            tr = subprocess.run(cmd, capture_output=True, creationflags=NOWIN, env=env, timeout=5)
+            if tr.returncode == 0:
+                found = enc
+                break
+        except Exception:
+            continue
+
+    with _HW_ENCODER_LOCK:
+        _HW_ENCODER_CACHE = (True, found)
+    return found
 
 
 def get_cpu_mode() -> str:
@@ -410,9 +476,15 @@ def apply_cpu_throttling(p: subprocess.Popen, mode: Optional[str] = None) -> Non
     if sys.platform == "win32":
         try:
             import ctypes
-            h = int(p._handle)
-            ctypes.windll.kernel32.SetProcessAffinityMask(h, ctypes.c_size_t(mask))
-            ctypes.windll.kernel32.SetPriorityClass(h, priority)
+            ptr_bits = ctypes.sizeof(ctypes.c_void_p) * 8
+            win_cores = min(eco_cores, ptr_bits)
+            win_mask = (1 << win_cores) - 1
+            h = ctypes.c_void_p(int(p._handle))
+            k32 = ctypes.windll.kernel32
+            k32.SetProcessAffinityMask.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+            k32.SetPriorityClass.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+            k32.SetProcessAffinityMask(h, ctypes.c_size_t(win_mask))
+            k32.SetPriorityClass(h, ctypes.c_uint32(priority))
         except Exception:
             pass
     elif sys.platform.startswith("linux"):
@@ -430,29 +502,50 @@ def apply_cpu_throttling(p: subprocess.Popen, mode: Optional[str] = None) -> Non
             pass
 
 
+def _kill_proc(p: subprocess.Popen) -> None:
+    try:
+        if p.poll() is not None:
+            return
+        if sys.platform == "win32":
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)],
+                           capture_output=True, creationflags=NOWIN)
+        else:
+            p.kill()
+    except Exception:
+        pass
+    try:
+        if p.poll() is None:
+            p.kill()
+            p.wait(timeout=1)
+    except Exception:
+        pass
+
+
+def kill_job_processes(job_id: str) -> None:
+    """Force kill active child processes belonging only to the given job_id."""
+    if not job_id:
+        return
+    with _PROCESS_LOCK:
+        procs = list(_JOB_PROCESSES.pop(job_id, set()))
+        for p in procs:
+            _ACTIVE_PROCESSES.discard(p)
+    for p in procs:
+        _kill_proc(p)
+
+
 def kill_active_processes() -> None:
     """Force kill all active child processes (e.g. ffmpeg) immediately."""
     with _PROCESS_LOCK:
         procs = list(_ACTIVE_PROCESSES)
         _ACTIVE_PROCESSES.clear()
+        _JOB_PROCESSES.clear()
     for p in procs:
-        try:
-            if sys.platform == "win32":
-                subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)],
-                               capture_output=True, creationflags=NOWIN)
-            else:
-                p.kill()
-        except Exception:
-            pass
-        try:
-            p.kill()
-            p.wait(timeout=1)
-        except Exception:
-            pass
+        _kill_proc(p)
 
 
 def run_ffmpeg(args: list[str], duration: float = 0, progress: Progress = _noop,
-               cancel: Optional[threading.Event] = None) -> None:
+               cancel: Optional[threading.Event] = None,
+               job_id: Optional[str] = None) -> None:
     mode = get_cpu_mode()
     total_cores = os.cpu_count() or 4
     if mode == "eco":
@@ -484,23 +577,20 @@ def run_ffmpeg(args: list[str], duration: float = 0, progress: Progress = _noop,
     apply_cpu_throttling(p, mode)
     with _PROCESS_LOCK:
         _ACTIVE_PROCESSES.add(p)
+        if job_id:
+            _JOB_PROCESSES.setdefault(job_id, set()).add(p)
+
+    done = threading.Event()
 
     def _cancel_watcher():
-        if cancel and cancel.wait():
-            try:
-                if sys.platform == "win32":
-                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)],
-                                   capture_output=True, creationflags=NOWIN)
-                else:
-                    p.kill()
-            except Exception:
-                pass
-            try:
-                p.kill()
-                p.wait(timeout=1)
-            except Exception:
-                pass
+        while not done.is_set():
+            if cancel and cancel.wait(timeout=0.15):
+                if done.is_set() or p.poll() is not None:
+                    return
+                _kill_proc(p)
+                return
 
+    cw = None
     if cancel is not None:
         cw = threading.Thread(target=_cancel_watcher, daemon=True)
         cw.start()
@@ -522,8 +612,18 @@ def run_ffmpeg(args: list[str], duration: float = 0, progress: Progress = _noop,
                     pass
         p.wait()
     finally:
+        done.set()
+        if p.poll() is None:
+            _kill_proc(p)
         with _PROCESS_LOCK:
             _ACTIVE_PROCESSES.discard(p)
+            if job_id and job_id in _JOB_PROCESSES:
+                _JOB_PROCESSES[job_id].discard(p)
+                if not _JOB_PROCESSES[job_id]:
+                    _JOB_PROCESSES.pop(job_id, None)
+        t.join(2)
+        if cw is not None:
+            cw.join(0.5)
         try:
             p.stdout.close()
         except Exception:
@@ -534,7 +634,6 @@ def run_ffmpeg(args: list[str], duration: float = 0, progress: Progress = _noop,
             pass
     if cancel is not None and cancel.is_set():
         raise Cancelled()
-    t.join(2)
     if p.returncode != 0:
         if cancel is not None and cancel.is_set():
             raise Cancelled()
@@ -559,7 +658,30 @@ AUDIO_CODEC = {
 EVEN = "scale=trunc(iw/2)*2:trunc(ih/2)*2"
 
 
-def _video_args(target: str, crf: int) -> list[str]:
+def _video_args(target: str, crf: int, hw_encoder: Optional[str] = None) -> list[str]:
+    if target in ("mp4", "mov", "mkv") and hw_encoder:
+        if hw_encoder == "h264_nvenc":
+            v = ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", str(crf), "-pix_fmt", "yuv420p",
+                 "-vf", EVEN, "-max_muxing_queue_size", "1024"]
+        elif hw_encoder == "h264_qsv":
+            v = ["-c:v", "h264_qsv", "-global_quality", str(crf), "-pix_fmt", "nv12",
+                 "-vf", EVEN, "-max_muxing_queue_size", "1024"]
+        elif hw_encoder == "h264_amf":
+            v = ["-c:v", "h264_amf", "-rc", "cqp", "-qp_i", str(crf), "-qp_p", str(crf),
+                 "-pix_fmt", "yuv420p", "-vf", EVEN, "-max_muxing_queue_size", "1024"]
+        elif hw_encoder == "h264_vaapi":
+            v = ["-vf", f"{EVEN},format=nv12,hwupload", "-c:v", "h264_vaapi", "-qp", str(crf),
+                 "-max_muxing_queue_size", "1024"]
+        elif hw_encoder == "h264_videotoolbox":
+            q = max(1, min(100, 100 - crf * 2))
+            v = ["-c:v", "h264_videotoolbox", "-q:v", str(q), "-vf", EVEN, "-max_muxing_queue_size", "1024"]
+        else:
+            v = None
+        if v is not None:
+            if target in ("mp4", "mov"):
+                return v + ["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]
+            return v + ["-c:a", "aac", "-b:a", "192k"]
+
     x264 = [
         "-c:v", "libx264", "-preset", "fast", "-crf", str(crf), "-pix_fmt", "yuv420p", "-vf", EVEN,
         "-x264-params", "rc-lookahead=20:sync-lookahead=4:mbtree=1", "-max_muxing_queue_size", "1024"
@@ -631,11 +753,11 @@ def _audio_filters(params: Optional[dict]) -> list[str]:
 
 
 def convert_media(src: Path, target: str, out: Path, settings, progress, cancel,
-                  params: Optional[dict] = None) -> None:
+                  params: Optional[dict] = None,
+                  job_id: Optional[str] = None) -> None:
     info = probe(src)
-    sf = fmt_of(src)
     af_args = _audio_filters(params)
-    abr = params.get("bitrate_k", settings.audio_bitrate_k) if params else settings.audio_bitrate_k
+    abr = (params.get("bitrate_k") or settings.audio_bitrate_k) if params else settings.audio_bitrate_k
 
     if target in AUDIO_OUT:
         if not info["audio"]:
@@ -645,31 +767,48 @@ def convert_media(src: Path, target: str, out: Path, settings, progress, cancel,
         else:
             codec = [a.replace("{abr}", str(abr)) for a in AUDIO_CODEC[target]]
         args = ["-i", str(src), "-map", "0:a:0", "-vn", *af_args, *codec, str(out)]
+        run_ffmpeg(args, info["duration"], progress, cancel, job_id=job_id)
     else:
         if not info["video"]:
             raise ConversionError("The source has no video stream.")
         crf = int(params.get("video_crf", params.get("crf", settings.video_crf))) if params else settings.video_crf
-        v_args = _video_args(target, crf)
-        if params and "video_preset" in params:
-            v_preset = str(params["video_preset"])
-            if "-preset" in v_args:
-                idx = v_args.index("-preset")
-                v_args[idx + 1] = v_preset
-        if not info["audio"]:
-            clean_v = []
-            skip_next = False
-            for a in v_args:
-                if skip_next:
-                    skip_next = False
-                    continue
-                if a in ("-c:a", "-b:a", "-q:a"):
-                    skip_next = True
-                    continue
-                clean_v.append(a)
-            args = ["-i", str(src), "-map", "0:v:0", "-an", *clean_v, str(out)]
+
+        def _build_v_cmd(hw_enc: Optional[str]) -> list[str]:
+            v_args = _video_args(target, crf, hw_encoder=hw_enc)
+            if not hw_enc and params and "video_preset" in params:
+                v_preset = str(params["video_preset"])
+                if "-preset" in v_args:
+                    idx = v_args.index("-preset")
+                    v_args[idx + 1] = v_preset
+            pre_in = ["-vaapi_device", "/dev/dri/renderD128"] if hw_enc == "h264_vaapi" else []
+            if not info["audio"]:
+                clean_v = []
+                skip_next = False
+                for a in v_args:
+                    if skip_next:
+                        skip_next = False
+                        continue
+                    if a in ("-c:a", "-b:a", "-q:a"):
+                        skip_next = True
+                        continue
+                    clean_v.append(a)
+                return [*pre_in, "-i", str(src), "-map", "0:v:0", "-an", *clean_v, str(out)]
+            return [*pre_in, "-i", str(src), "-map", "0:v:0", "-map", "0:a:0?", *af_args, *v_args, str(out)]
+
+        hw_enc = None
+        if target in ("mp4", "mov", "mkv") and getattr(settings, "hw_accel", True):
+            hw_enc = detect_hw_encoder()
+
+        if hw_enc:
+            try:
+                run_ffmpeg(_build_v_cmd(hw_enc), info["duration"], progress, cancel, job_id=job_id)
+            except Cancelled:
+                raise
+            except ConversionError:
+                out.unlink(missing_ok=True)
+                run_ffmpeg(_build_v_cmd(None), info["duration"], progress, cancel, job_id=job_id)
         else:
-            args = ["-i", str(src), "-map", "0:v:0", "-map", "0:a:0?", *af_args, *v_args, str(out)]
-    run_ffmpeg(args, info["duration"], progress, cancel)
+            run_ffmpeg(_build_v_cmd(None), info["duration"], progress, cancel, job_id=job_id)
     chk = probe(out)
     if target in AUDIO_OUT and not chk["audio"]:
         raise ConversionError("Validation failed: output has no audio stream.")
@@ -682,11 +821,11 @@ def convert_media(src: Path, target: str, out: Path, settings, progress, cancel,
 # ------------------------------------------------------------------ images
 def _fitz():
     try:
-        import fitz
+        import pymupdf as fitz
         return fitz
     except ImportError:
         try:
-            import pymupdf as fitz
+            import fitz
             return fitz
         except ImportError:
             raise ConversionError("PDF/SVG support needs the PyMuPDF library, which is not installed.")
@@ -738,9 +877,10 @@ def _flatten(im, bg=(255, 255, 255)):
 def convert_image(src: Path, target: str, out: Path, settings) -> None:
     from PIL import Image, ImageOps
     raw_im = load_image(src)
+    im = None
+    frames = []
     try:
         n = getattr(raw_im, "n_frames", 1)
-        sf = fmt_of(src)
         animated_ok = target in ("webp", "tiff") and n > 1
         if not animated_ok:
             try:
@@ -751,7 +891,7 @@ def convert_image(src: Path, target: str, out: Path, settings) -> None:
             _images_to_docx([raw_im], out)
             return
         if animated_ok:
-            frames, durs = [], []
+            durs = []
             for i in range(n):
                 raw_im.seek(i)
                 durs.append(raw_im.info.get("duration", 100))
@@ -781,7 +921,9 @@ def convert_image(src: Path, target: str, out: Path, settings) -> None:
                 sizes = [s for s in (16, 24, 32, 48, 64, 128, 256) if s <= max(ic.size)] or [ic.size[0]]
                 ic.save(out, "ICO", sizes=[(s, s) for s in sizes])
             elif target == "pdf":
-                _flatten(im).save(out, "PDF", resolution=float(im.info.get("dpi", (150, 150))[0] or 150))
+                dpi_val = im.info.get("dpi", (150, 150))
+                dpi_x = dpi_val[0] if isinstance(dpi_val, (tuple, list)) and dpi_val else dpi_val
+                _flatten(im).save(out, "PDF", resolution=float(dpi_x or 150))
             elif target == "heic":
                 import pillow_heif
                 pillow_heif.register_heif_opener()
@@ -789,6 +931,16 @@ def convert_image(src: Path, target: str, out: Path, settings) -> None:
             else:
                 raise ConversionError(f"Unsupported image target {target}")
     finally:
+        for fr in frames:
+            try:
+                fr.close()
+            except Exception:
+                pass
+        if im is not None and im is not raw_im:
+            try:
+                im.close()
+            except Exception:
+                pass
         try:
             raw_im.close()
         except Exception:
@@ -823,7 +975,7 @@ def _images_to_docx(images, out: Path) -> None:
         buf = io.BytesIO()
         _flatten(im).save(buf, "PNG")
         buf.seek(0)
-        ratio = im.size[0] / im.size[1]
+        ratio = im.size[0] / max(1, im.size[1])
         w = maxw if maxw / ratio <= maxh else int(maxh * ratio)
         doc.add_picture(buf, width=w)
         if i < len(images) - 1:
@@ -899,15 +1051,21 @@ def text_to_image(text: str, out: Path, fmt: str, settings) -> None:
     pad = 60
     w, h = cols * cw + pad * 2, min(len(lines) * lh + pad * 2, 60000)
     img = Image.new("RGB", (w, h), "white")
-    d = ImageDraw.Draw(img)
-    for i, ln in enumerate(lines):
-        if pad + i * lh > h - pad:
-            break
-        d.text((pad, pad + i * lh), ln, fill="black", font=font)
-    if fmt == "jpg":
-        img.save(out, "JPEG", quality=settings.jpg_quality)
-    else:
-        img.save(out, "PNG", optimize=True)
+    try:
+        d = ImageDraw.Draw(img)
+        for i, ln in enumerate(lines):
+            if pad + i * lh > h - pad:
+                break
+            d.text((pad, pad + i * lh), ln, fill="black", font=font)
+        if fmt == "jpg":
+            img.save(out, "JPEG", quality=getattr(settings, "jpg_quality", 90))
+        else:
+            img.save(out, "PNG", optimize=True)
+    finally:
+        try:
+            img.close()
+        except Exception:
+            pass
 
 
 def _has_fitz() -> bool:
@@ -959,7 +1117,7 @@ def pandoc(args: list[str], cwd=None) -> None:
     r = subprocess.run([need_tool("pandoc"), *args], capture_output=True, text=True, cwd=cwd,
                        encoding="utf-8", errors="replace", creationflags=NOWIN, env=clean_subprocess_env())
     if r.returncode != 0:
-        raise ConversionError("Pandoc failed:\n" + r.stderr.strip()[-1500:])
+        raise ConversionError("Pandoc failed:\n" + (r.stderr.strip()[-1500:] or f"exit code {r.returncode}"))
 
 
 def pdf_to_text(src: Path) -> str:
@@ -1007,18 +1165,26 @@ def pdf_to_images(src: Path, fmt: str, ws: Workspace, settings, progress) -> Non
             for i, page in enumerate(doc):
                 pix = page.get_pixmap(dpi=300, alpha=False)
                 im = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
-                name = f"{src.stem}.{fmt}" if n == 1 else f"Page {i + 1:03d}.{fmt}"
-                if fmt == "jpg":
-                    im.save(target_dir / name, "JPEG", quality=settings.jpg_quality, dpi=(300, 300))
-                else:
-                    im.save(target_dir / name, "PNG", optimize=True, dpi=(300, 300))
+                try:
+                    name = f"{src.stem}.{fmt}" if n == 1 else f"Page {i + 1:03d}.{fmt}"
+                    if fmt == "jpg":
+                        im.save(target_dir / name, "JPEG", quality=settings.jpg_quality, dpi=(300, 300))
+                    else:
+                        im.save(target_dir / name, "PNG", optimize=True, dpi=(300, 300))
+                finally:
+                    im.close()
                 progress((i + 1) / n)
         return
     pdftoppm = shutil.which("pdftoppm")
     if pdftoppm:
         tmp_dir = Path(tempfile.mkdtemp(prefix="vitarg_pdfimg_"))
         try:
-            subprocess.run([pdftoppm, "-png", "-r", "300", str(src), str(tmp_dir / "p")], check=True, capture_output=True)
+            try:
+                subprocess.run([pdftoppm, "-png", "-r", "300", str(src), str(tmp_dir / "p")],
+                               check=True, capture_output=True, creationflags=NOWIN, env=clean_subprocess_env())
+            except subprocess.CalledProcessError as e:
+                err_msg = (e.stderr or b"").decode("utf-8", errors="replace").strip()[-300:]
+                raise ConversionError(f"pdftoppm failed: {err_msg or f'exit code {e.returncode}'}")
             rendered = sorted(tmp_dir.glob("p*.png"))
             if not rendered:
                 raise ConversionError("The PDF has no pages.")
@@ -1170,7 +1336,7 @@ def safe_extract(src: Path, dest: Path) -> None:
                     raise ConversionError(f"Special files inside archives are not supported: {m.name}")
             t.extractall(dest)
     elif f == "gz":
-        name = src.name[:-3] if src.name.lower().endswith(".gz") else src.stem
+        name = (src.name[:-3] if src.name.lower().endswith(".gz") else src.stem) or "extracted"
         with gzip.open(src, "rb") as gi, open(dest / name, "wb") as go:
             shutil.copyfileobj(gi, go)
     elif f == "7z":
@@ -1191,7 +1357,7 @@ def pack(srcdir: Path, target: str, out: Path) -> None:
                 if it.is_dir():
                     z.write(it, it.name + "/")
                     for sub in sorted(it.rglob("*")):
-                        z.write(sub, str(sub.relative_to(srcdir)) + ("/" if sub.is_dir() else ""))
+                        z.write(sub, sub.relative_to(srcdir).as_posix() + ("/" if sub.is_dir() else ""))
                 else:
                     z.write(it, it.name)
     elif target in ("tar", "gz"):
@@ -1215,12 +1381,78 @@ def convert_archive(src: Path, sf: str, target: str, ws: Workspace) -> None:
     shutil.rmtree(tmp, ignore_errors=True)
 
 
+def archive_paths(sources, target: str, settings, progress: Progress = _noop,
+                  cancel: Optional[threading.Event] = None,
+                  custom_name: str = "") -> list[Path]:
+    """Pack one or more files/directories into a single archive (zip/tar/gz/7z)."""
+    items = [Path(s) for s in sources if Path(s).exists()]
+    if not items:
+        raise ConversionError("No files or folders found to archive.")
+    if target not in ARCHIVES:
+        raise ConversionError(f"Unsupported archive format: .{target}")
+    if target == "7z" and not _has_py7zr():
+        raise ConversionError("7Z output needs py7zr, which is not installed.")
+
+    with Workspace(settings, items[0]) as ws:
+        base = items[0].name if (len(items) == 1 and items[0].is_dir()) else (
+            items[0].stem if len(items) == 1 else "Archive"
+        )
+        ext = "tar.gz" if target == "gz" else target
+        out = ws.path(f"{base}.{ext}")
+        n = len(items)
+
+        if target == "zip":
+            with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+                for i, it in enumerate(items):
+                    if cancel is not None and cancel.is_set():
+                        raise Cancelled()
+                    if it.is_dir():
+                        z.write(it, it.name + "/")
+                        for sub in sorted(it.rglob("*")):
+                            if cancel is not None and cancel.is_set():
+                                raise Cancelled()
+                            rel = it.name + "/" + sub.relative_to(it).as_posix()
+                            z.write(sub, rel + ("/" if sub.is_dir() else ""))
+                    else:
+                        z.write(it, it.name)
+                    progress((i + 1) / n * 0.95)
+        elif target in ("tar", "gz"):
+            with tarfile.open(out, "w:gz" if target == "gz" else "w") as t:
+                for i, it in enumerate(items):
+                    if cancel is not None and cancel.is_set():
+                        raise Cancelled()
+                    t.add(it, arcname=it.name)
+                    progress((i + 1) / n * 0.95)
+        elif target == "7z":
+            import py7zr
+            with py7zr.SevenZipFile(out, "w") as z:
+                for i, it in enumerate(items):
+                    if cancel is not None and cancel.is_set():
+                        raise Cancelled()
+                    z.writeall(it, arcname=it.name)
+                    progress((i + 1) / n * 0.95)
+
+        if cancel is not None and cancel.is_set():
+            raise Cancelled()
+        progress(1.0)
+        published = ws.publish()
+        if custom_name and custom_name.strip():
+            from .rename import apply_custom_rename
+            published = [Path(p) for p in apply_custom_rename([str(p) for p in published], custom_name, start_index=1)]
+        return published
+
+
 # ------------------------------------------------------------------ public API
 def convert(src, target: str, settings, progress: Progress = _noop,
             cancel: Optional[threading.Event] = None,
             custom_name: str = "", index: int = 1,
-            params: Optional[dict] = None) -> list[Path]:
+            params: Optional[dict] = None,
+            job_id: Optional[str] = None) -> list[Path]:
     src = Path(src)
+    if src.is_dir():
+        if target in ARCHIVES:
+            return archive_paths([src], target, settings, progress, cancel, custom_name=custom_name)
+        raise ConversionError(f"Folders can only be converted to archives, not .{target}")
     if not src.is_file():
         raise ConversionError(f"Source file not found: {src}")
     sf = fmt_of(src)
@@ -1231,7 +1463,7 @@ def convert(src, target: str, settings, progress: Progress = _noop,
         ext = "tar.gz" if target == "gz" else target
         out = ws.path(f"{src.stem if not src.name.lower().endswith('.tar.gz') else src.name[:-7]}.{ext}")
         if fam in ("audio", "video"):
-            convert_media(src, target, out, settings, progress, cancel, params=params)
+            convert_media(src, target, out, settings, progress, cancel, params=params, job_id=job_id)
         elif fam == "image":
             convert_image(src, target, out, settings)
         elif fam in ("pdf", "doc"):
@@ -1253,19 +1485,85 @@ def convert(src, target: str, settings, progress: Progress = _noop,
 def convert_batch(sources, target: str, settings, progress: Progress = _noop,
                   cancel: Optional[threading.Event] = None,
                   custom_name: str = "",
-                  params: Optional[dict] = None):
+                  params: Optional[dict] = None,
+                  job_id: Optional[str] = None):
     """Convert several files. Returns (outputs, errors[(source, message)])."""
-    outs, errs = [], []
+    sources = [Path(s) for s in sources]
+    if not sources:
+        return [], []
+
+    # Mixed-family or folder drops targeting an archive -> pack into one clean archive
+    if target in ARCHIVES and (
+        any(s.is_dir() for s in sources)
+        or any(family(fmt_of(s)) != "archive" for s in sources)
+    ):
+        outs = archive_paths(sources, target, settings, progress, cancel, custom_name=custom_name)
+        return outs, []
+
     n = len(sources)
+    if n > 1 and target != "pdf":
+        from concurrent.futures import as_completed
+        from concurrent.futures.thread import ThreadPoolExecutor
+        max_w = 2 if get_cpu_mode() == "eco" else min(6, os.cpu_count() or 4)
+        max_w = min(max_w, n)
+        prog_vals = [0.0] * n
+        prog_lock = threading.Lock()
+        results_by_idx: dict[int, tuple[list[Path], Optional[tuple[str, str]]]] = {}
+
+        def _worker(idx: int, s: Path):
+            if cancel is not None and cancel.is_set():
+                raise Cancelled()
+
+            def _sub_prog(f: float):
+                with prog_lock:
+                    prog_vals[idx] = max(0.0, min(1.0, float(f)))
+                    avg = sum(prog_vals) / n
+                progress(avg)
+
+            try:
+                res = convert(s, target, settings, _sub_prog, cancel,
+                              custom_name=custom_name, index=idx + 1, params=params, job_id=job_id)
+                _sub_prog(1.0)
+                return idx, res, None
+            except Cancelled:
+                raise
+            except ConversionError as e:
+                _sub_prog(1.0)
+                return idx, [], (s.name, str(e))
+            except Exception as e:
+                _sub_prog(1.0)
+                return idx, [], (s.name, f"{type(e).__name__}: {e}")
+
+        with ThreadPoolExecutor(max_workers=max_w) as pool:
+            futs = [pool.submit(_worker, i, s) for i, s in enumerate(sources)]
+            for fut in as_completed(futs):
+                try:
+                    idx, res, err = fut.result()
+                    results_by_idx[idx] = (res, err)
+                except Cancelled:
+                    for pending in futs:
+                        pending.cancel()
+                    raise
+
+        outs, errs = [], []
+        for i in range(n):
+            res, err = results_by_idx.get(i, ([], None))
+            outs.extend(res)
+            if err is not None:
+                errs.append(err)
+        progress(1.0)
+        return outs, errs
+
+    outs, errs = [], []
     for i, s in enumerate(sources):
         try:
             outs += convert(s, target, settings, lambda f, i=i: progress((i + f) / n), cancel,
-                            custom_name=custom_name, index=i+1, params=params)
+                            custom_name=custom_name, index=i + 1, params=params, job_id=job_id)
         except Cancelled:
             raise
         except ConversionError as e:
-            errs.append((Path(s).name, str(e)))
+            errs.append((s.name, str(e)))
         except Exception as e:  # unexpected: still report with the file name
-            errs.append((Path(s).name, f"{type(e).__name__}: {e}"))
+            errs.append((s.name, f"{type(e).__name__}: {e}"))
         progress((i + 1) / n)
     return outs, errs

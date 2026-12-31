@@ -43,6 +43,11 @@ A fast, lightweight, and modern **drag-and-drop file converter & toolkit** for W
 - **Extract Text** — Extract text from PDF documents and images (with OCR support) directly to `.txt` files, clipboard, or both.
 
 ### ⚡ Smart Productivity Tools
+- **Custom One-Drop Recipes (`Convert ↔ Tools ↔ Recipes`)** — Chain multi-step workflows (e.g. *Web Ready*, *Clean Photo*, *Discord Video*, *Podcast Audio*, or your own custom chains in Settings) into a single radial wheel drop.
+- **Folder & Mixed-File Drops** — Drop entire folders or mixed file types onto the wheel to archive (`ZIP`, `7Z`, `TAR`, `GZ`) or run universal tools seamlessly.
+- **Parallel Batch + GPU Hardware Acceleration** — Convert multiple files concurrently with multi-threaded batching and automatic GPU video encoding (`NVENC`, `QSV`, `AMF`, `VAAPI`) with transparent `libx264` fallback.
+- **Per-Job Cancellation** — Cancel individual running jobs without interrupting other concurrent conversions.
+- **Persistent & Edge-Docked Drop Target** — Remembers its screen position across restarts and can magnetically dock to the nearest screen edge as a sleek purple sliver that expands on hover or drag.
 - **CPU Throttling Switch (Eco Mode)** — Smooth background CPU Eco Mode preserves system performance and prevents game/PC lag during conversions.
 - **Undo / Rollback (Ctrl+Z)** — Revert the last operation with one click from the completion dialog, tray menu, or Settings. Safely deletes generated files and restores any backed-up originals.
 - **Pre-Action Rename & Custom Naming** — Review and customize output file names or apply smart templates (`{name}_{date}`, `{name}_{num}`, `{name}-vitarg`) before converting or running tools, with live output preview and automatic extension handling.
@@ -107,7 +112,7 @@ chmod +x install.sh
 ### 🎯 The Interactive Radial Wheel
 - **Trigger**: Drag any file in your file manager and press **Shift** (Conversion Wheel) or **Alt + Shift** (Tools Wheel) — or drag onto the **Floating Drop Target**.
 - **Persistent Latching**: Once the wheel appears, releasing Shift or the mouse button keeps the wheel open. Take your time to review options!
-- **Interactive Center Toggle**: Click or drop files onto the center circle (or press `Tab`) to instantly flip between **Convert ↔ Tools**.
+- **Interactive Center Toggle**: Click or drop files onto the center circle (or press `Tab`) to instantly cycle between **Convert ↔ Tools ↔ Recipes**.
 - **Execute**: Drop or click on any petal to run that action.
 - **Dismiss**: Click outside the wheel or press `Esc`.
 
