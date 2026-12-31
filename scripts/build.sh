@@ -27,6 +27,7 @@ echo "=== [3/5] Building Standalone Linux ELF Binary with PyInstaller ==="
 rm -rf build dist
 pyinstaller --noconfirm --clean --windowed --name Vitarg \
     --add-data "assets:assets" \
+    --collect-submodules vitarg \
     --collect-all pillow_heif --collect-all py7zr --collect-all fitz --collect-all pymupdf \
     run_vitarg.py
 

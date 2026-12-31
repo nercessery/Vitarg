@@ -99,6 +99,7 @@ Remove-Item -Recurse -Force build, dist -ErrorAction SilentlyContinue
     --add-data "tools\ffprobe.exe;tools" `
     --add-data "tools\pandoc.exe;tools" `
     --add-data "tools\licenses;tools\licenses" `
+    --collect-submodules vitarg `
     --collect-all pillow_heif --collect-all py7zr --collect-all pymupdf `
     --exclude-module vitarg.fetcher `
     --hidden-import win32com.client --hidden-import pythoncom --hidden-import winsound `

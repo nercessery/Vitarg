@@ -803,6 +803,11 @@ def selftest() -> int:
     missing = [t for t in ("ffmpeg", "ffprobe", "pandoc") if not engine.find_tool(t)]
     try:
         import fitz, docx, PIL, PySide6, py7zr, urllib.request  # noqa
+        from . import (  # noqa: F401
+            wheel, dialogs, jobs, monitor, settingsdialog, recipes, tools,
+            theme, updater, inspector, keys, undo, settings, estimator,
+            rename, glass, icons, geometry, cropmath,
+        )
         if sys.platform == "win32":
             import win32com.client  # noqa
     except ImportError as e:
