@@ -3,15 +3,18 @@ from __future__ import annotations
 import os
 import sys
 import threading
+import time
 from .settings import VK, MODIFIERS, normalize
 
 _user32 = None
-_PT = None
 _x11 = None
 _x11_dpy = None
 _x11_root = None
 _x11_lock = threading.Lock()
 _qt_pressed_vks: set[int] = set()
+_SWAP_CACHE_VAL = False
+_SWAP_CACHE_TS = -10.0
+_SWAP_CACHE_TTL = 2.0
 
 if sys.platform == "win32":
     import ctypes
@@ -23,7 +26,6 @@ if sys.platform == "win32":
     _user32.GetSystemMetrics.restype = ctypes.c_int
     _user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
     _user32.GetCursorPos.restype = wintypes.BOOL
-    _PT = wintypes.POINT()
 elif sys.platform.startswith("linux"):
     # Initialize X11 connection if DISPLAY is available (works on X11 and XWayland)
     if os.environ.get("DISPLAY"):
@@ -215,9 +217,13 @@ def key_down(vk: int) -> bool:
 
 def primary_button_down() -> bool:
     """Respects swapped mouse buttons on Windows; checks X11/Qt left button on Linux."""
+    global _SWAP_CACHE_VAL, _SWAP_CACHE_TS
     if _user32:
-        swapped = bool(_user32.GetSystemMetrics(23))            # SM_SWAPBUTTON
-        return key_down(0x02 if swapped else 0x01)
+        now = time.monotonic()
+        if (now - _SWAP_CACHE_TS) >= _SWAP_CACHE_TTL:
+            _SWAP_CACHE_VAL = bool(_user32.GetSystemMetrics(23))            # SM_SWAPBUTTON
+            _SWAP_CACHE_TS = now
+        return key_down(0x02 if _SWAP_CACHE_VAL else 0x01)
     return key_down(0x01)
 
 
@@ -235,8 +241,6 @@ def cursor_pos() -> tuple[int, int]:
     except Exception:
         pass
     if _user32:
-        import ctypes
-        from ctypes import wintypes
         pt = wintypes.POINT()
         if _user32.GetCursorPos(ctypes.byref(pt)):
             return (pt.x, pt.y)

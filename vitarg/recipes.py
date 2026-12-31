@@ -1,6 +1,6 @@
 """Custom One-Drop Recipes: multi-step conversion & tool chains for Vitarg."""
 from __future__ import annotations
-import copy, shutil, tempfile, threading, uuid
+import json, os, shutil, threading, uuid
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -99,25 +99,70 @@ def _normalize_recipe(raw: dict, builtin: bool = False) -> Optional[dict]:
     }
 
 
-def all_recipes(settings=None) -> list[dict]:
-    """Return built-in recipes followed by valid custom recipes from settings."""
-    out = [copy.deepcopy(r) for r in BUILTIN_RECIPES]
-    seen = {r["id"] for r in out}
+_RECIPES_LOCK = threading.Lock()
+_RECIPES_CACHE: dict[str, tuple[list[dict], dict[str, dict]]] = {}
+
+
+def _clone_recipe(r: dict) -> dict:
+    return {
+        "id": r["id"],
+        "name": r["name"],
+        "icon": r["icon"],
+        "families": list(r["families"]),
+        "steps": [
+            {**st, "params": dict(st.get("params") or {})}
+            for st in r["steps"]
+        ],
+        "builtin": r.get("builtin", False),
+    }
+
+
+def _get_cached_recipes(settings=None) -> tuple[list[dict], dict[str, dict]]:
     customs = getattr(settings, "recipes", None) if settings is not None else None
+    if isinstance(customs, list) and customs:
+        try:
+            sig = json.dumps(customs, sort_keys=True, default=str)
+        except Exception:
+            sig = repr(customs)
+    else:
+        sig = ""
+
+    with _RECIPES_LOCK:
+        cached = _RECIPES_CACHE.get(sig)
+    if cached is not None:
+        return cached
+
+    out: list[dict] = []
+    by_id: dict[str, dict] = {}
+    for raw in BUILTIN_RECIPES:
+        norm = _normalize_recipe(raw, builtin=True)
+        if norm and norm["id"] not in by_id:
+            out.append(norm)
+            by_id[norm["id"]] = norm
     if isinstance(customs, list):
         for raw in customs:
             norm = _normalize_recipe(raw, builtin=False)
-            if norm and norm["id"] not in seen:
-                seen.add(norm["id"])
+            if norm and norm["id"] not in by_id:
                 out.append(norm)
-    return out
+                by_id[norm["id"]] = norm
+
+    with _RECIPES_LOCK:
+        if len(_RECIPES_CACHE) >= 16:
+            _RECIPES_CACHE.clear()
+        _RECIPES_CACHE[sig] = (out, by_id)
+    return out, by_id
+
+
+def all_recipes(settings=None) -> list[dict]:
+    """Return built-in recipes followed by valid custom recipes from settings."""
+    out, _ = _get_cached_recipes(settings)
+    return [_clone_recipe(r) for r in out]
 
 
 def get_recipe(recipe_id: str, settings=None) -> Optional[dict]:
-    for r in all_recipes(settings):
-        if r["id"] == recipe_id:
-            return r
-    return None
+    _, by_id = _get_cached_recipes(settings)
+    r = by_id.get(recipe_id)
+    return _clone_recipe(r) if r is not None else None
 
 
 def recipes_for(paths, settings=None) -> list[dict]:
@@ -185,22 +230,34 @@ class _TempSettings:
 def _should_skip_resize_upscale(src: Path, params: dict) -> bool:
     if not params.get("no_upscale"):
         return False
-    if family(fmt_of(src)) != "image":
+    fmt = fmt_of(src)
+    if family(fmt) != "image":
         return False
     tw = int(params.get("width", 0) or 0)
     th = int(params.get("height", 0) or 0)
     if tw <= 0 and th <= 0:
         return False
     try:
-        from PIL import ImageOps
-        raw = engine.load_image(src)
-        try:
-            im = ImageOps.exif_transpose(raw)
-            w, h = im.width, im.height
-            if im is not raw:
-                im.close()
-        finally:
-            raw.close()
+        if fmt == "svg":
+            def _svg_dims(fz):
+                with fz.open(str(src)) as doc:
+                    r = doc[0].rect
+                    return max(1, int(round(r.width))), max(1, int(round(r.height)))
+            w, h = engine.with_fitz(_svg_dims)
+        else:
+            if fmt == "heic":
+                try:
+                    import pillow_heif
+                    pillow_heif.register_heif_opener()
+                except ImportError:
+                    return False
+            from PIL import Image
+            with Image.open(src) as im:
+                w, h = im.size
+                if im.format != "PNG" or any(k in im.info for k in ("exif", "eXIf", "XML:com.adobe.xmp")):
+                    ex = im.getexif()
+                    if ex and ex.get(0x0112) in (5, 6, 7, 8):
+                        w, h = h, w
         if tw > 0 and th > 0:
             return w <= tw and h <= th
         if tw > 0:
@@ -217,9 +274,9 @@ def _run_single_file_recipe(src: Path, recipe: dict, settings, progress: Progres
                             index: int, job_id: Optional[str]) -> list[Path]:
     steps = recipe["steps"]
     n_steps = len(steps)
-    stage_root = Path(tempfile.mkdtemp(prefix=".vitarg-recipe-"))
-    try:
+    with Workspace(settings, src, job_id=job_id) as ws:
         current = src
+        ws_root = ws.work.resolve()
         for s_idx, step in enumerate(steps):
             if cancel is not None and cancel.is_set():
                 raise Cancelled()
@@ -227,7 +284,7 @@ def _run_single_file_recipe(src: Path, recipe: dict, settings, progress: Progres
             sid = step["id"]
             params = dict(step.get("params") or {})
             step_prog = lambda f, si=s_idx: progress((si + f) / n_steps)
-            step_dir = stage_root / f"step_{s_idx}"
+            step_dir = ws.work / f"_step_{s_idx}"
             step_dir.mkdir(parents=True, exist_ok=True)
             stg = _TempSettings(settings, step_dir)
 
@@ -257,25 +314,24 @@ def _run_single_file_recipe(src: Path, recipe: dict, settings, progress: Progres
         if cancel is not None and cancel.is_set():
             raise Cancelled()
 
-        # Publish final staged output cleanly beside destination via Workspace
-        with Workspace(settings, src) as ws:
-            ext = ".tar.gz" if current.name.lower().endswith(".tar.gz") else current.suffix
-            slug = "".join(ch for ch in recipe["name"] if ch.isalnum() or ch in (" ", "-", "_")).strip() or "Recipe"
-            final_name = f"{src.stem} {slug}{ext}" if not current.is_dir() else f"{src.stem} {slug}"
-            dest = ws.path(final_name)
-            if current.is_dir():
-                shutil.copytree(current, dest)
-            else:
-                shutil.copy2(current, dest)
-            published = ws.publish()
+        ext = ".tar.gz" if current.name.lower().endswith(".tar.gz") else current.suffix
+        slug = "".join(ch for ch in recipe["name"] if ch.isalnum() or ch in (" ", "-", "_")).strip() or "Recipe"
+        final_name = f"{src.stem} {slug}{ext}" if not current.is_dir() else f"{src.stem} {slug}"
+        dest = ws.path(final_name)
+        cur_res = current.resolve()
+        if ws_root in cur_res.parents:
+            os.replace(current, dest)
+        elif current.is_dir():
+            shutil.copytree(current, dest)
+        else:
+            shutil.copy2(current, dest)
+        published = ws.publish()
 
-        if custom_name and custom_name.strip():
-            from .rename import apply_custom_rename
-            published = [Path(p) for p in apply_custom_rename([str(p) for p in published], custom_name, start_index=index)]
-        progress(1.0)
-        return published
-    finally:
-        shutil.rmtree(stage_root, ignore_errors=True)
+    if custom_name and custom_name.strip():
+        from .rename import apply_custom_rename
+        published = [Path(p) for p in apply_custom_rename([str(p) for p in published], custom_name, start_index=index)]
+    progress(1.0)
+    return published
 
 
 def run_recipe(recipe_id: str, paths, settings, progress: Progress = _noop,
@@ -290,25 +346,13 @@ def run_recipe(recipe_id: str, paths, settings, progress: Progress = _noop,
     if not sources:
         raise ConversionError("No files provided for recipe.")
 
-    outs: list[Path] = []
-    errs: list[tuple[str, str]] = []
-    n = len(sources)
-    for i, src in enumerate(sources):
-        if cancel is not None and cancel.is_set():
-            raise Cancelled()
+    def _worker(idx: int, src: Path, sub_prog) -> list[Path]:
         if not src.exists():
-            errs.append((src.name, f"Source file not found: {src}"))
-            progress((i + 1) / n)
-            continue
-        try:
-            sub = lambda f, idx=i: progress((idx + f) / n)
-            outs += _run_single_file_recipe(src, recipe, settings, sub, cancel,
-                                            custom_name=custom_name, index=i + 1, job_id=job_id)
-        except Cancelled:
-            raise
-        except ConversionError as e:
-            errs.append((src.name, str(e)))
-        except Exception as e:
-            errs.append((src.name, f"{type(e).__name__}: {e}"))
-        progress((i + 1) / n)
+            raise ConversionError(f"Source file not found: {src}")
+        return _run_single_file_recipe(
+            src, recipe, settings, sub_prog, cancel,
+            custom_name=custom_name, index=idx + 1, job_id=job_id,
+        )
+
+    outs, errs = engine.run_batch_tasks(sources, _worker, progress=progress, cancel=cancel)
     return tools.ToolResult(outs, errs)

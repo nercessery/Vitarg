@@ -11,7 +11,7 @@ function Use-Venv($pythonExe) {
         if ($LASTEXITCODE -eq 0) { return $true }
     }
     Remove-Item -Recurse -Force .venv -ErrorAction SilentlyContinue
-    & $pythonExe -m venv --system-site-packages .venv | Out-Host
+    & $pythonExe -m venv .venv | Out-Host
     if ($LASTEXITCODE -ne 0) { return $false }
     & $vp -c "import PIL, PySide6, fitz, docx, py7zr, win32com, PyInstaller" 2>&1 | Out-Host
     if ($LASTEXITCODE -eq 0) { return $true }
@@ -19,7 +19,7 @@ function Use-Venv($pythonExe) {
     if (Test-Path "$root\requirements.txt") {
         & $vp -m pip install -r requirements.txt --quiet | Out-Host
     } else {
-        & $vp -m pip install PySide6 pillow pillow_heif py7zr python-docx pymupdf pywin32 pyinstaller requests --quiet | Out-Host
+        & $vp -m pip install PySide6 pillow pillow_heif py7zr python-docx pymupdf pywin32 pyinstaller --quiet | Out-Host
     }
     $installOk = ($LASTEXITCODE -eq 0)
     & $vp -c "import PIL, PySide6, fitz, docx, py7zr, win32com, PyInstaller" 2>&1 | Out-Host
@@ -68,7 +68,11 @@ if (-not $ok) {
 if (-not $ok) { throw "Could not install the required libraries." }
 $py = Join-Path $root ".venv\Scripts\python.exe"
 
-& "$PSScriptRoot\fetch_tools.ps1"
+& $py "$PSScriptRoot\fetch_tools.py" --platform windows
+if ($LASTEXITCODE -ne 0) {
+    Write-Error "fetch_tools.py failed with exit code $LASTEXITCODE"
+    exit 1
+}
 
 if (Test-Path "$root\tests") {
     Write-Host "=== Running tests ==="
@@ -90,8 +94,13 @@ Write-Host "=== Building Application ==="
 Remove-Item -Recurse -Force build, dist -ErrorAction SilentlyContinue
 & $py -m PyInstaller --noconfirm --clean --windowed --name Vitarg `
     --icon assets\vitarg.ico `
-    --add-data "assets;assets" --add-data "tools;tools" `
-    --collect-all pillow_heif --collect-all py7zr --collect-all fitz --collect-all pymupdf `
+    --add-data "assets;assets" `
+    --add-data "tools\ffmpeg.exe;tools" `
+    --add-data "tools\ffprobe.exe;tools" `
+    --add-data "tools\pandoc.exe;tools" `
+    --add-data "tools\licenses;tools\licenses" `
+    --collect-all pillow_heif --collect-all py7zr --collect-all pymupdf `
+    --exclude-module vitarg.fetcher `
     --hidden-import win32com.client --hidden-import pythoncom --hidden-import winsound `
     run_vitarg.py
 if ($LASTEXITCODE -ne 0) {
@@ -138,13 +147,34 @@ if ($p.ExitCode -ne 0) {
 
 Write-Host "=== Generating Manifest & Lightweight Update Package (Vitarg-app.zip) ==="
 & $py -c "from vitarg.updater import generate_manifest; from vitarg import __version__; import json, pathlib; m = generate_manifest(pathlib.Path('dist/Vitarg'), __version__); pathlib.Path('dist/manifest.json').write_text(json.dumps(m, indent=2), encoding='utf-8')"
+if ($LASTEXITCODE -ne 0) {
+    Write-Error "Manifest generation failed with exit code $LASTEXITCODE"
+    exit 1
+}
 if (Test-Path "dist\manifest.json") {
     Write-Host "Manifest generated successfully: dist\manifest.json"
 }
 
 $appZip = Join-Path $root "dist\Vitarg-app.zip"
 Remove-Item $appZip -ErrorAction SilentlyContinue
-& $py -c "import zipfile, pathlib; p = pathlib.Path('dist/Vitarg'); z = zipfile.ZipFile('dist/Vitarg-app.zip', 'w', zipfile.ZIP_DEFLATED); [z.write(f, f.relative_to(p)) for f in p.rglob('*') if f.is_file() and not str(f.relative_to(p)).replace(chr(92), '/').lower().startswith('tools/')]; z.close()"
+& $py -c @"
+import os, pathlib, zipfile
+p = pathlib.Path('dist/Vitarg')
+is_junction = getattr(os.path, 'isjunction', None)
+with zipfile.ZipFile('dist/Vitarg-app.zip', 'w', zipfile.ZIP_DEFLATED) as z:
+    for root, dirs, files in os.walk(p, followlinks=False):
+        dirs[:] = [d for d in dirs if not (is_junction and is_junction(os.path.join(root, d)))]
+        for fn in files:
+            fp = pathlib.Path(root) / fn
+            rel = fp.relative_to(p).as_posix().lower()
+            if rel.startswith(('tools/', '_internal/tools/')):
+                continue
+            z.write(fp, fp.relative_to(p))
+"@
+if ($LASTEXITCODE -ne 0) {
+    Write-Error "Vitarg-app.zip packaging failed with exit code $LASTEXITCODE"
+    exit 1
+}
 if (Test-Path $appZip) {
     Write-Host "Vitarg-app.zip packaged successfully ($([math]::Round((Get-Item $appZip).Length / 1MB, 1)) MB)"
 }
@@ -158,7 +188,12 @@ $iscc = @(
 ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
 
 if ($iscc) {
-    & $iscc installer\Vitarg.iss
+    $ver = (& $py -c "from vitarg import __version__; print(__version__)").Trim()
+    if ($LASTEXITCODE -ne 0 -or -not $ver) {
+        Write-Error "Could not read version from vitarg/__init__.py"
+        exit 1
+    }
+    & $iscc "/DAppVersion=$ver" installer\Vitarg.iss
     if ($LASTEXITCODE -ne 0) {
         Write-Error "Inno Setup compiler failed with exit code $LASTEXITCODE"
         exit 1

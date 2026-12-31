@@ -82,7 +82,7 @@ Visit the [**Releases**](../../releases) page:
 
 ### 🪟 Windows
 Download **`Vitarg-Setup.exe`**:
-- Installs to `Program Files\Vitarg`
+- Installs to `%LOCALAPPDATA%\Programs\Vitarg`
 - Automatically creates a desktop shortcut with the Vitarg purple icon
 - Adds a Start Menu shortcut
 - Registers a clean Windows uninstaller in Apps & Features

@@ -1,6 +1,14 @@
 """Tool option dialogs: generic form dialog and the crop editor (matches the reference screenshot)."""
+from collections import OrderedDict
+import os
 from pathlib import Path
-from PySide6.QtCore import Qt, QPointF, QRectF, QTimer, Signal, QSize
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import shiboken6
+from PySide6.QtCore import Qt, QObject, QPointF, QRectF, QRunnable, QThreadPool, QTimer, Signal, QSize
 from PySide6.QtGui import QPixmap, QImage, QPainter, QColor, QPen, QBrush, QCursor, QIntValidator
 from PySide6.QtWidgets import (QWidget, QLabel, QPushButton, QHBoxLayout, QVBoxLayout, QComboBox, QSpinBox,
                                QDoubleSpinBox, QLineEdit, QColorDialog, QButtonGroup, QGridLayout, QSlider,
@@ -14,6 +22,131 @@ from .tools import CHOICE, FLOAT, INT, COLOR
 
 from .tools import PREVIEW_TOOLS, make_preview
 
+_CHECKER_CACHE: OrderedDict[tuple[int, int, int], object] = OrderedDict()
+
+
+class _TaskSignals(QObject):
+    done = Signal(int, object, object)  # (task_id, result, error)
+
+
+class _BgTask(QRunnable):
+    def __init__(self, task_id: int, fn):
+        super().__init__()
+        self.task_id = task_id
+        self.fn = fn
+        self.signals = _TaskSignals()
+        self.setAutoDelete(True)
+
+    def run(self):
+        try:
+            res = self.fn()
+            err = None
+        except Exception as e:
+            res = None
+            err = e
+        try:
+            if shiboken6.isValid(self.signals):
+                self.signals.done.emit(self.task_id, res, err)
+        except RuntimeError:
+            pass
+
+
+def _purge_audio_preview() -> None:
+    if sys.platform == "win32":
+        try:
+            import winsound
+            winsound.PlaySound(None, winsound.SND_PURGE)
+        except Exception:
+            pass
+
+
+def play_audio_preview(src, af: str, lock: threading.Lock, check_audio: bool = True, timeout: int = 10) -> None:
+    if not lock.acquire(blocking=False):
+        return
+
+    def _bg():
+        fd, tmp_wav = tempfile.mkstemp(suffix=".wav")
+        os.close(fd)
+        try:
+            if check_audio:
+                try:
+                    if not engine.probe(src).get("audio"):
+                        return
+                except Exception:
+                    pass
+            cmd = [engine.need_tool("ffmpeg"), "-hide_banner", "-loglevel", "error", "-y", "-ss", "0", "-t", "2", "-i", str(src)]
+            if af:
+                cmd += ["-filter:a", af]
+            cmd += ["-c:a", "pcm_s16le", tmp_wav]
+            subprocess.run(cmd, capture_output=True, creationflags=engine.NOWIN, timeout=timeout)
+            if os.path.exists(tmp_wav) and os.path.getsize(tmp_wav) > 0:
+                if sys.platform == "win32":
+                    import winsound
+                    winsound.PlaySound(tmp_wav, winsound.SND_FILENAME | winsound.SND_NODEFAULT)
+                else:
+                    for player in ("paplay", "aplay", "pw-play", "ffplay"):
+                        p = shutil.which(player)
+                        if p:
+                            pcmd = [p, "-nodisp", "-autoexit", tmp_wav] if player == "ffplay" else [p, tmp_wav]
+                            subprocess.run(pcmd, capture_output=True, env=engine.clean_subprocess_env(), timeout=timeout)
+                            break
+        except subprocess.TimeoutExpired:
+            pass
+        finally:
+            try:
+                os.unlink(tmp_wav)
+            except OSError:
+                pass
+            lock.release()
+
+    threading.Thread(target=_bg, daemon=True).start()
+
+
+def _build_rename_box(
+    default_name: str,
+    on_enter,
+    title: str,
+    hint_text: str | None = None,
+    select_all: bool = False,
+) -> tuple[QWidget, QLineEdit]:
+    ren_box = QWidget()
+    r_lay = QVBoxLayout(ren_box)
+    r_lay.setContentsMargins(0, 6, 0, 4)
+    r_lay.setSpacing(4)
+
+    r_title = QLabel(title)
+    r_title.setObjectName("rename_title")
+    r_lay.addWidget(r_title)
+
+    edit = QLineEdit(default_name)
+    if select_all:
+        edit.selectAll()
+    edit.returnPressed.connect(on_enter)
+    r_lay.addWidget(edit)
+
+    t_row = QHBoxLayout()
+    t_row.setSpacing(6)
+    for label, pattern in (
+        ("Original", default_name),
+        ("+ Date", f"{default_name}_{{date}}"),
+        ("+ 01", f"{default_name}_{{num}}"),
+        ("-vitarg", f"{default_name}-vitarg"),
+    ):
+        b = QPushButton(label)
+        b.setObjectName("template_btn")
+        b.setFixedHeight(23)
+        b.clicked.connect(lambda _=False, p=pattern, ed=edit: ed.setText(p))
+        t_row.addWidget(b)
+    t_row.addStretch(1)
+    r_lay.addLayout(t_row)
+
+    if hint_text:
+        hint = QLabel(hint_text)
+        hint.setObjectName("hint")
+        r_lay.addWidget(hint)
+
+    return ren_box, edit
+
 
 def pil_image_to_qimage(im) -> QImage:
     im = im.convert("RGBA")
@@ -25,6 +158,11 @@ def checkerboard(size, cell=12):
     from PIL import Image
     w, h = max(1, int(size[0])), max(1, int(size[1]))
     c = max(1, int(cell))
+    key = (w, h, c)
+    cached = _CHECKER_CACHE.get(key)
+    if cached is not None:
+        _CHECKER_CACHE.move_to_end(key)
+        return cached.copy()
     gw = (w + c - 1) // c
     gh = (h + c - 1) // c
     # Build tiny 1px-per-cell grid and nearest-neighbor upscale (50x faster than Python paste loop)
@@ -36,7 +174,11 @@ def checkerboard(size, cell=12):
     row_odd = row_odd[:gw * 4]
     grid_bytes = b"".join(row_odd if y % 2 else row_even for y in range(gh))
     grid = Image.frombytes("RGBA", (gw, gh), grid_bytes)
-    return grid.resize((gw * c, gh * c), Image.NEAREST).crop((0, 0, w, h))
+    res = grid.resize((gw * c, gh * c), Image.NEAREST).crop((0, 0, w, h))
+    _CHECKER_CACHE[key] = res
+    if len(_CHECKER_CACHE) > 8:
+        _CHECKER_CACHE.popitem(last=False)
+    return res.copy()
 
 
 class FormDialog(Panel):
@@ -46,17 +188,18 @@ class FormDialog(Panel):
         super().__init__(tool.label.title(), 540 if has_prev else 380, parent)
         self.tool = tool
         self.widgets = {}
+        self._sliders = {}
         self.has_prev = has_prev
         self.preview_label = None
         self.info = None
         self.duration = 0.0
-        if has_prev and tool.id in ("trim", "speed", "snapshot"):
-            try:
-                self.duration = engine.probe(self.paths[0])["duration"]
-            except Exception:
-                self.duration = 0.0
+        self._closed = False
+        self._preview_gen = 0
+        self._next_tid = 0
+        self._bg_callbacks = {}
+        self._limit_info = None
         if has_prev:
-            self.preview_label = QLabel()
+            self.preview_label = QLabel("Loading preview…")
             self.preview_label.setAlignment(Qt.AlignCenter)
             self.preview_label.setFixedHeight(350)
             self.preview_label.setWordWrap(True)
@@ -81,10 +224,6 @@ class FormDialog(Panel):
                 w.currentTextChanged.connect(self._refresh)
             elif k == FLOAT:
                 lo, hi = f["min"], f["max"]
-                if self.duration and f["key"] in ("start", "end", "time"):
-                    hi = self.duration
-                    if f["key"] == "end":
-                        d = self.duration
                 w = QDoubleSpinBox(); w.setRange(lo, hi); w.setDecimals(2); w.setSingleStep(0.1 if hi <= 10 else 0.5); w.setValue(d)
                 w.valueChanged.connect(self._refresh)
                 if has_prev:                                      # slider linked to the spin box (range read lazily)
@@ -97,6 +236,7 @@ class FormDialog(Panel):
                     grid.addWidget(sl, r, 1)
                     grid.addWidget(w, r, 2)
                     self.widgets[f["key"]] = w
+                    self._sliders[f["key"]] = sl
                     continue
             elif k == INT:
                 w = QSpinBox(); w.setRange(f["min"], f["max"]); w.setValue(d); w.valueChanged.connect(self._refresh)
@@ -121,75 +261,26 @@ class FormDialog(Panel):
             _on_mode_change(self.widgets["mode"].currentText())
 
         if tool.id == "target_compress" and "preset" in self.widgets:
-            import math
             src = Path(preview_paths[0]) if preview_paths else None
-            dur = getattr(self, "duration", 0.0)
             orig_mb = 0.0
             if src and src.is_file():
                 try:
                     orig_mb = src.stat().st_size / (1024 * 1024)
                 except OSError:
                     orig_mb = 0.0
-                if not dur:
-                    try:
-                        from .engine import probe
-                        dur = float(probe(src).get("duration", 0.0))
-                    except Exception:
-                        dur = 0.0
 
-            # Calculate minimum realistic size
-            min_mb = 1
-            if dur > 0:
-                # 20 kbps video + 32 kbps audio = 52 kbps min
-                min_bits = 52000 * dur
-                min_mb = max(1, math.ceil(min_bits / (8 * 1024 * 1024 * 0.95)))
+            self._apply_target_compress_bounds(orig_mb, 0.0)
 
-            # Filter preset combo items based on achievable size and original size
-            combo = self.widgets["preset"]
-            std_options = [("8 MB", 8), ("10 MB", 10), ("25 MB", 25), ("50 MB", 50)]
-            valid_items = []
-            for label, mb_val in std_options:
-                # Only include if >= min_mb and (if orig_mb > 0) < orig_mb
-                if mb_val >= min_mb:
-                    if orig_mb <= 0 or mb_val < orig_mb:
-                        valid_items.append(label)
-
-            valid_items.append("Custom MB")
-            combo.blockSignals(True)
-            combo.clear()
-            combo.addItems(valid_items)
-            combo.blockSignals(False)
-
-            # Restrict Custom MB spinbox range
-            if "custom_mb" in self.widgets:
-                sb = self.widgets["custom_mb"]
-                max_mb = max(min_mb + 10, int(orig_mb) if orig_mb > 0 else 2000)
-                sb.setRange(min_mb, max_mb)
-                # Set initial value to default or first valid option
-                def_preset = tool.form[0]["default"] if tool.form else "25 MB"
-                if def_preset in valid_items:
-                    chosen_preset = def_preset
-                elif valid_items and valid_items[0] != "Custom MB":
-                    chosen_preset = valid_items[0]
-                else:
-                    chosen_preset = "Custom MB"
-                combo.setCurrentText(chosen_preset)
-                if chosen_preset != "Custom MB" and chosen_preset.split()[0].isdigit():
-                    sb.setValue(int(chosen_preset.split()[0]))
-                else:
-                    sb.setValue(min_mb)
-
-            # Add helpful status badge if video size is known
-            if orig_mb > 0 or min_mb > 1:
-                limit_info = QLabel(
-                    f"ℹ️ Original: <b>{orig_mb:.1f} MB</b> &nbsp;·&nbsp; Minimum achievable: <b>{min_mb} MB</b>"
+            if orig_mb > 0:
+                self._limit_info = QLabel(
+                    f"ℹ️ Original: <b>{orig_mb:.1f} MB</b> &nbsp;·&nbsp; Minimum achievable: <b>1 MB</b>"
                 )
-                limit_info.setStyleSheet(
+                self._limit_info.setStyleSheet(
                     "background: rgba(124, 58, 237, 0.15); border: 1px solid rgba(124, 58, 237, 0.35); "
                     "border-radius: 6px; padding: 4px 8px; color: #E0E7FF; font-size: 11px; margin-top: 4px;"
                 )
-                limit_info.setAlignment(Qt.AlignCenter)
-                self.body.addWidget(limit_info)
+                self._limit_info.setAlignment(Qt.AlignCenter)
+                self.body.addWidget(self._limit_info)
 
             def _on_target_change(p):
                 is_custom = (p == "Custom MB")
@@ -199,6 +290,19 @@ class FormDialog(Panel):
                         self.widgets["custom_mb"].setValue(int(p.split()[0]))
             self.widgets["preset"].currentTextChanged.connect(_on_target_change)
             _on_target_change(self.widgets["preset"].currentText())
+
+            if src and src.is_file():
+                self._run_bg(
+                    lambda s=src: float(engine.probe(s).get("duration", 0.0)),
+                    lambda dur, _e, om=orig_mb: self._on_target_probe(om, dur),
+                )
+
+        if has_prev and tool.id in ("trim", "speed", "snapshot"):
+            p0 = self.paths[0]
+            self._run_bg(
+                lambda s=p0: float(engine.probe(s)["duration"]),
+                lambda dur, _e: self._on_duration_probed(dur),
+            )
 
         if has_prev and tool.id in ("volume", "eq"):
             self.play_btn = QPushButton("🔊 Listen Preview Sample (2s)")
@@ -212,35 +316,13 @@ class FormDialog(Panel):
         # Output Name section
         self.rename_edit = None
         if self.paths:
-            ren_box = QWidget()
-            rb_lay = QVBoxLayout(ren_box)
-            rb_lay.setContentsMargins(0, 6, 0, 4)
-            rb_lay.setSpacing(4)
-            rb_lbl = QLabel("🏷️ Output File Name (Optional):")
-            rb_lbl.setStyleSheet("color: #A0A0AB; font-size: 11px; font-weight: bold;")
-            rb_lay.addWidget(rb_lbl)
-
             p0 = Path(self.paths[0])
             def_name = p0.stem if len(self.paths) == 1 else "{name}"
-            self.rename_edit = QLineEdit(def_name)
-            self.rename_edit.setStyleSheet(
-                "background: rgba(0, 0, 0, 0.35); border: 1px solid rgba(255, 255, 255, 0.15); "
-                "border-radius: 6px; padding: 4px 8px; color: #FFFFFF;"
+            ren_box, self.rename_edit = _build_rename_box(
+                def_name,
+                self.accept,
+                "🏷️ Output File Name (Optional):",
             )
-            self.rename_edit.returnPressed.connect(self.accept)
-            rb_lay.addWidget(self.rename_edit)
-
-            # Quick template buttons
-            t_row = QHBoxLayout()
-            t_row.setSpacing(4)
-            for lbl, tag in (("+ Date", f"{def_name}_{{date}}"), ("+ 01", f"{def_name}_{{num}}"), ("-vitarg", f"{def_name}-vitarg"), ("Original", def_name)):
-                b = QPushButton(lbl)
-                b.setFixedHeight(22)
-                b.setStyleSheet("background: rgba(255, 255, 255, 0.08); font-size: 10px; padding: 2px 6px; border-radius: 4px;")
-                b.clicked.connect(lambda _=False, t=tag: self.rename_edit.setText(t))
-                t_row.addWidget(b)
-            t_row.addStretch(1)
-            rb_lay.addLayout(t_row)
             self.body.addWidget(ren_box)
 
         row = QHBoxLayout()
@@ -251,27 +333,143 @@ class FormDialog(Panel):
         if has_prev:
             self._render()
 
+    def _run_bg(self, fn, callback):
+        self._next_tid += 1
+        tid = self._next_tid
+        task = _BgTask(tid, fn)
+        self._bg_callbacks[tid] = (task.signals, callback)
+        task.signals.done.connect(self._on_bg_done, Qt.QueuedConnection)
+        QThreadPool.globalInstance().start(task)
+
+    def _on_bg_done(self, tid: int, res, err):
+        entry = self._bg_callbacks.pop(tid, None)
+        if self._closed or not shiboken6.isValid(self) or entry is None:
+            return
+        entry[1](res, err)
+
+    def _on_duration_probed(self, dur):
+        if not dur or dur <= 0:
+            return
+        self.duration = float(dur)
+        for key in ("start", "end", "time"):
+            w = self.widgets.get(key)
+            if w is None:
+                continue
+            old_max = w.maximum()
+            w.setMaximum(self.duration)
+            if key == "end" and abs(w.value() - old_max) < 1e-3:
+                w.setValue(self.duration)
+            sl = self._sliders.get(key)
+            if sl is not None:
+                lo, hi = w.minimum(), w.maximum()
+                sl.blockSignals(True)
+                sl.setValue(int((w.value() - lo) / max(1e-9, hi - lo) * 1000))
+                sl.blockSignals(False)
+
+    def _apply_target_compress_bounds(self, orig_mb: float, dur: float):
+        import math
+        min_mb = 1
+        if dur > 0:
+            min_bits = 52000 * dur
+            min_mb = max(1, math.ceil(min_bits / (8 * 1024 * 1024 * 0.95)))
+
+        combo = self.widgets["preset"]
+        cur_preset = combo.currentText()
+        std_options = [("8 MB", 8), ("10 MB", 10), ("25 MB", 25), ("50 MB", 50)]
+        valid_items = []
+        for label, mb_val in std_options:
+            if mb_val >= min_mb and (orig_mb <= 0 or mb_val < orig_mb):
+                valid_items.append(label)
+        valid_items.append("Custom MB")
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItems(valid_items)
+        combo.blockSignals(False)
+
+        if "custom_mb" in self.widgets:
+            sb = self.widgets["custom_mb"]
+            max_mb = max(min_mb + 10, int(orig_mb) if orig_mb > 0 else 2000)
+            sb.setRange(min_mb, max_mb)
+            def_preset = cur_preset if cur_preset in valid_items else (self.tool.form[0]["default"] if self.tool.form else "25 MB")
+            if def_preset in valid_items:
+                chosen_preset = def_preset
+            elif valid_items and valid_items[0] != "Custom MB":
+                chosen_preset = valid_items[0]
+            else:
+                chosen_preset = "Custom MB"
+            combo.setCurrentText(chosen_preset)
+            if chosen_preset != "Custom MB" and chosen_preset.split()[0].isdigit():
+                sb.setValue(int(chosen_preset.split()[0]))
+            else:
+                sb.setValue(max(min_mb, sb.value()))
+        return min_mb
+
+    def _on_target_probe(self, orig_mb: float, dur):
+        if not dur or dur <= 0:
+            return
+        self.duration = float(dur)
+        min_mb = self._apply_target_compress_bounds(orig_mb, self.duration)
+        if self._limit_info is not None and shiboken6.isValid(self._limit_info):
+            self._limit_info.setText(
+                f"ℹ️ Original: <b>{orig_mb:.1f} MB</b> &nbsp;·&nbsp; Minimum achievable: <b>{min_mb} MB</b>"
+            )
+
+    def reject(self):
+        self._closed = True
+        _purge_audio_preview()
+        super().reject()
+
+    def accept(self):
+        self._closed = True
+        _purge_audio_preview()
+        super().accept()
+
+    def hideEvent(self, e):
+        _purge_audio_preview()
+        super().hideEvent(e)
+
+    def closeEvent(self, e):
+        self._closed = True
+        _purge_audio_preview()
+        super().closeEvent(e)
+
     def _refresh(self, *_):
         if self.has_prev:
             self._timer.start(180)            # debounce: slow previews (video frames, compression) run once you pause
 
     def _render(self):
-        try:
-            im, text = make_preview(self.tool.id, self.paths, self.values())
-        except Exception as e:
+        if self._closed or not self.has_prev:
+            return
+        self._preview_gen += 1
+        gen = self._preview_gen
+        tool_id = self.tool.id
+        paths = list(self.paths)
+        vals = self.values()
+        self._run_bg(
+            lambda: make_preview(tool_id, paths, vals),
+            lambda res, err, g=gen: self._on_preview_ready(g, res, err),
+        )
+
+    def _on_preview_ready(self, gen: int, res, err):
+        if self._closed or gen != self._preview_gen or not shiboken6.isValid(self):
+            return
+        if err is not None:
             self.preview_label.setPixmap(QPixmap())
-            self.preview_label.setText(f"Preview unavailable: {e}")
+            self.preview_label.setText(f"Preview unavailable: {err}")
             self.info.setText("")
             return
+        im, text = res
         self.info.setText(text)
         if im is None:
+            self.preview_label.setPixmap(QPixmap())
             self.preview_label.setText("No preview for this file type")
             return
+        from PIL import Image
+        im.thumbnail((500, 340), Image.BILINEAR)
         im = im.convert("RGBA")
         base = checkerboard(im.size)
         base.alpha_composite(im)
-        pm = QPixmap.fromImage(pil_image_to_qimage(base))
-        self.preview_label.setPixmap(pm.scaled(500, 340, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        self.preview_label.setPixmap(QPixmap.fromImage(pil_image_to_qimage(base)))
 
     def _paint(self, b, hexv):
         c = QColor(hexv)
@@ -294,57 +492,65 @@ class FormDialog(Panel):
     def _play_audio_sample(self):
         if not self.paths:
             return
-        import threading, tempfile, subprocess, os, shutil, sys
         if not hasattr(self, "_preview_lock"):
             self._preview_lock = threading.Lock()
-        if not self._preview_lock.acquire(blocking=False):
-            return
-        src = self.paths[0]
+        from .tools import build_audio_filter
         vals = self.values()
         tool_id = self.tool.id
-        def _bg():
-            fd, tmp_wav = tempfile.mkstemp(suffix=".wav")
-            os.close(fd)
-            try:
-                from .tools import build_audio_filter
-                vol = int(vals.get("volume", 100 if tool_id == "eq" else 150))
-                pr = vals.get("preset", "Flat" if tool_id == "volume" else "Bass Boost")
-                af = build_audio_filter(vol, pr)
-                cmd = [engine.need_tool("ffmpeg"), "-hide_banner", "-loglevel", "error", "-y", "-ss", "0", "-t", "2", "-i", str(src)]
-                if af:
-                    cmd += ["-filter:a", af]
-                cmd += ["-c:a", "pcm_s16le", tmp_wav]
-                subprocess.run(cmd, capture_output=True, creationflags=engine.NOWIN)
-                if os.path.exists(tmp_wav) and os.path.getsize(tmp_wav) > 0:
-                    if sys.platform == "win32":
-                        import winsound
-                        winsound.PlaySound(tmp_wav, winsound.SND_FILENAME)
-                    else:
-                        for player in ("paplay", "aplay", "pw-play", "ffplay"):
-                            p = shutil.which(player)
-                            if p:
-                                cmd = [p, "-nodisp", "-autoexit", tmp_wav] if player == "ffplay" else [p, tmp_wav]
-                                subprocess.run(cmd, capture_output=True, env=engine.clean_subprocess_env())
-                                break
-            finally:
-                try:
-                    os.unlink(tmp_wav)
-                except OSError:
-                    pass
-                self._preview_lock.release()
-        threading.Thread(target=_bg, daemon=True).start()
+        vol = int(vals.get("volume", 100 if tool_id == "eq" else 150))
+        pr = vals.get("preset", "Flat" if tool_id == "volume" else "Bass Boost")
+        af = build_audio_filter(vol, pr)
+        play_audio_preview(self.paths[0], af, self._preview_lock, check_audio=True, timeout=10)
 
 
 # ---------------------------------------------------------------------------- crop
 def pil_to_qimage_crop(path, max_dim=1200) -> tuple[QImage, tuple[int, int]]:
     from PIL import ImageOps, Image
-    im = ImageOps.exif_transpose(engine.load_image(path)).convert("RGBA")
-    orig_w, orig_h = im.width, im.height
-    if max(orig_w, orig_h) > max_dim:
-        im.thumbnail((max_dim, max_dim), Image.BILINEAR)
-    data = im.tobytes("raw", "RGBA")
-    q = QImage(data, im.width, im.height, im.width * 4, QImage.Format_RGBA8888)
-    return q.copy(), (orig_w, orig_h)
+    p = Path(path)
+    f = engine.fmt_of(p)
+    if f == "svg":
+        im = engine.load_image(p)
+        try:
+            orig_w, orig_h = im.width, im.height
+            if max(orig_w, orig_h) > max_dim:
+                im.thumbnail((max_dim, max_dim), Image.BILINEAR)
+            if im.mode != "RGBA":
+                im = im.convert("RGBA")
+            data = im.tobytes("raw", "RGBA")
+            q = QImage(data, im.width, im.height, im.width * 4, QImage.Format_RGBA8888)
+            return q.copy(), (orig_w, orig_h)
+        finally:
+            im.close()
+    if f == "heic":
+        try:
+            import pillow_heif
+            pillow_heif.register_heif_opener()
+        except ImportError:
+            raise engine.ConversionError("HEIC support needs pillow-heif, which is not installed.")
+    with Image.open(p) as im:
+        orig_w, orig_h = im.size
+        orient = 1
+        if im.format != "PNG" or any(k in im.info for k in ("exif", "eXIf", "XML:com.adobe.xmp")):
+            try:
+                orient = im.getexif().get(0x0112, 1)
+            except Exception:
+                orient = 1
+        if orient in (5, 6, 7, 8):
+            orig_w, orig_h = orig_h, orig_w
+        if im.format == "JPEG":
+            try:
+                im.draft("RGB", (max_dim, max_dim))
+            except Exception:
+                pass
+        if max(im.width, im.height) > max_dim:
+            im.thumbnail((max_dim, max_dim), Image.BILINEAR)
+        if orient != 1:
+            im = ImageOps.exif_transpose(im)
+        if im.mode != "RGBA":
+            im = im.convert("RGBA")
+        data = im.tobytes("raw", "RGBA")
+        q = QImage(data, im.width, im.height, im.width * 4, QImage.Format_RGBA8888)
+        return q.copy(), (orig_w, orig_h)
 
 
 class CropCanvas(QWidget):
@@ -364,6 +570,21 @@ class CropCanvas(QWidget):
         self.scale = s
         self.setFixedSize(max(1, int(orig_w * s)), max(1, int(orig_h * s)))
         self.setMouseTracking(True)
+        self._display_pm: QPixmap | None = None
+        self._display_dpr: float | None = None
+        self._ensure_display_pm()
+
+    def _ensure_display_pm(self):
+        dpr = self.devicePixelRatioF() or 1.0
+        if self._display_pm is not None and self._display_dpr == dpr:
+            return
+        tw = max(1, int(round(self.width() * dpr)))
+        th = max(1, int(round(self.height() * dpr)))
+        scaled = self.img.scaled(tw, th, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+        pm = QPixmap.fromImage(scaled)
+        pm.setDevicePixelRatio(dpr)
+        self._display_pm = pm
+        self._display_dpr = dpr
 
     def to_w(self, x, y):
         return QPointF(x * self.scale, y * self.scale)
@@ -383,9 +604,13 @@ class CropCanvas(QWidget):
         self.set_sel(self.bounds)
 
     def paintEvent(self, e):
+        self._ensure_display_pm()
         p = QPainter(self)
-        p.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
-        p.drawImage(self.rect(), self.img)
+        p.setRenderHints(QPainter.Antialiasing)
+        if self._display_pm is not None:
+            p.drawPixmap(self.rect(), self._display_pm)
+        else:
+            p.drawImage(self.rect(), self.img)
         l, t, r, b = self.sel
         full = QRectF(self.rect())
         sel = QRectF(self.to_w(l, t), self.to_w(r, b))
@@ -476,7 +701,11 @@ class CropDialog(Panel):
 
     def _sync(self):
         l, t, r, b = self.canvas.sel
-        self.w_edit.setText(str(round(r - l))); self.h_edit.setText(str(round(b - t)))
+        wt, ht = str(round(r - l)), str(round(b - t))
+        if self.w_edit.text() != wt:
+            self.w_edit.setText(wt)
+        if self.h_edit.text() != ht:
+            self.h_edit.setText(ht)
 
     def _typed(self, which):
         try:
@@ -501,6 +730,10 @@ class ActionConfirmDialog(Panel):
         self.is_conv = is_conv
         from .settings import Settings
         self.settings = settings or Settings()
+        self._closed = False
+        self._next_tid = 0
+        self._bg_callbacks = {}
+        self._preview_badge = None
         p0 = self.paths[0] if self.paths else None
         n_files = len(self.paths)
 
@@ -525,20 +758,22 @@ class ActionConfirmDialog(Panel):
         src_lbl.setWordWrap(True)
         self.body.addWidget(src_lbl)
 
-        # 2. Conversion / Action Preview badge
+        # 2. Conversion / Action Preview badge (created synchronously, populated asynchronously)
         if is_conv and p0 and not p0.is_dir():
-            try:
+            prev_badge = QLabel("📊 Estimating output size…")
+            prev_badge.setStyleSheet(
+                "background: rgba(124, 58, 237, 0.15); border: 1px solid rgba(124, 58, 237, 0.35); "
+                "border-radius: 6px; padding: 6px 10px; color: #E0E7FF; font-size: 11px;"
+            )
+            prev_badge.setWordWrap(True)
+            self.body.addWidget(prev_badge)
+            self._preview_badge = prev_badge
+
+            def _est_work(src_p=p0, tgt=target_or_tool):
                 from .estimator import estimate_conversion
-                est = estimate_conversion(p0, target_or_tool)
-                prev_badge = QLabel(f"📊 {est['summary']}")
-                prev_badge.setStyleSheet(
-                    "background: rgba(124, 58, 237, 0.15); border: 1px solid rgba(124, 58, 237, 0.35); "
-                    "border-radius: 6px; padding: 6px 10px; color: #E0E7FF; font-size: 11px;"
-                )
-                prev_badge.setWordWrap(True)
-                self.body.addWidget(prev_badge)
-            except Exception:
-                pass
+                return estimate_conversion(src_p, tgt)
+
+            self._run_bg(_est_work, self._on_estimate_ready)
 
         # 3. Conversion Options Section (when is_conv and target is audio or video)
         target_lower = str(target_or_tool).lower().lstrip(".")
@@ -667,47 +902,15 @@ class ActionConfirmDialog(Panel):
             self.body.addWidget(opts_box)
 
         # 4. Rename Section
-        ren_box = QWidget()
-        r_lay = QVBoxLayout(ren_box)
-        r_lay.setContentsMargins(0, 6, 0, 6)
-        r_lay.setSpacing(4)
-
-        r_title = QLabel("🏷️ Output File Name (Edit before converting):")
-        r_title.setStyleSheet("color: #7C3AED; font-weight: bold; font-size: 12px;")
-        r_lay.addWidget(r_title)
-
         ext = f".{target_or_tool.lower().lstrip('.')}" if is_conv else (p0.suffix if p0 else "")
         default_name = p0.stem if (p0 and n_files == 1) else "{name}"
-
-        self.name_edit = QLineEdit(default_name)
-        self.name_edit.setStyleSheet(
-            "background: rgba(0, 0, 0, 0.4); border: 1.5px solid #7C3AED; "
-            "border-radius: 6px; padding: 6px 10px; color: #FFFFFF; font-size: 13px;"
+        ren_box, self.name_edit = _build_rename_box(
+            default_name,
+            self.accept,
+            "🏷️ Output File Name (Edit before converting):",
+            hint_text=f"Extension <b>{ext}</b> will be preserved automatically. Press Enter to proceed.",
+            select_all=True,
         )
-        self.name_edit.selectAll()
-        self.name_edit.returnPressed.connect(self.accept)
-        r_lay.addWidget(self.name_edit)
-
-        # Template buttons
-        t_row = QHBoxLayout()
-        t_row.setSpacing(6)
-        for label, pattern in (
-            ("Original", default_name),
-            ("+ Date", f"{default_name}_{{date}}"),
-            ("+ 01", f"{default_name}_{{num}}"),
-            ("-vitarg", f"{default_name}-vitarg")
-        ):
-            b = QPushButton(label)
-            b.setFixedHeight(24)
-            b.setStyleSheet("background: rgba(255, 255, 255, 0.08); font-size: 11px; padding: 2px 8px; border-radius: 4px;")
-            b.clicked.connect(lambda _=False, p=pattern: self.name_edit.setText(p))
-            t_row.addWidget(b)
-        t_row.addStretch(1)
-        r_lay.addLayout(t_row)
-
-        hint = QLabel(f"Extension <b>{ext}</b> will be preserved automatically. Press Enter to proceed.")
-        hint.setObjectName("hint")
-        r_lay.addWidget(hint)
         self.body.addWidget(ren_box)
 
         # 5. Action Buttons
@@ -726,6 +929,47 @@ class ActionConfirmDialog(Panel):
         btn_row.addWidget(ok_btn)
         self.body.addLayout(btn_row)
 
+    def _run_bg(self, fn, callback):
+        self._next_tid += 1
+        tid = self._next_tid
+        task = _BgTask(tid, fn)
+        self._bg_callbacks[tid] = (task.signals, callback)
+        task.signals.done.connect(self._on_bg_done, Qt.QueuedConnection)
+        QThreadPool.globalInstance().start(task)
+
+    def _on_bg_done(self, tid: int, res, err):
+        entry = self._bg_callbacks.pop(tid, None)
+        if self._closed or not shiboken6.isValid(self) or entry is None:
+            return
+        entry[1](res, err)
+
+    def _on_estimate_ready(self, est, err):
+        if self._preview_badge is None or not shiboken6.isValid(self._preview_badge):
+            return
+        if err is not None or not est:
+            self._preview_badge.hide()
+            return
+        self._preview_badge.setText(f"📊 {est['summary']}")
+
+    def reject(self):
+        self._closed = True
+        _purge_audio_preview()
+        super().reject()
+
+    def accept(self):
+        self._closed = True
+        _purge_audio_preview()
+        super().accept()
+
+    def hideEvent(self, e):
+        _purge_audio_preview()
+        super().hideEvent(e)
+
+    def closeEvent(self, e):
+        self._closed = True
+        _purge_audio_preview()
+        super().closeEvent(e)
+
     def _get_selected_bitrate_k(self) -> int:
         if hasattr(self, "bitrate_combo"):
             txt = self.bitrate_combo.currentText()
@@ -738,50 +982,14 @@ class ActionConfirmDialog(Panel):
     def _play_preview_sample(self):
         if not self.paths:
             return
-        import threading, tempfile, subprocess, os, shutil, sys
         if not hasattr(self, "_preview_lock"):
             self._preview_lock = threading.Lock()
-        if not self._preview_lock.acquire(blocking=False):
-            return
         src = self.paths[0]
         vol = self.vol_spin.value()
         eq_pr = self.eq_combo.currentText()
         from .tools import build_audio_filter
         af = build_audio_filter(vol, eq_pr)
-
-        def _bg():
-            fd, tmp_wav = tempfile.mkstemp(suffix=".wav")
-            os.close(fd)
-            try:
-                try:
-                    inf = engine.probe(src)
-                    if not inf.get("audio"):
-                        return
-                except Exception:
-                    pass
-                cmd = [engine.need_tool("ffmpeg"), "-hide_banner", "-loglevel", "error", "-y", "-ss", "0", "-t", "2", "-i", str(src)]
-                if af:
-                    cmd += ["-filter:a", af]
-                cmd += ["-c:a", "pcm_s16le", tmp_wav]
-                subprocess.run(cmd, capture_output=True, creationflags=engine.NOWIN)
-                if os.path.exists(tmp_wav) and os.path.getsize(tmp_wav) > 0:
-                    if sys.platform == "win32":
-                        import winsound
-                        winsound.PlaySound(tmp_wav, winsound.SND_FILENAME)
-                    else:
-                        for player in ("paplay", "aplay", "pw-play", "ffplay"):
-                            p = shutil.which(player)
-                            if p:
-                                cmd = [p, "-nodisp", "-autoexit", tmp_wav] if player == "ffplay" else [p, tmp_wav]
-                                subprocess.run(cmd, capture_output=True, env=engine.clean_subprocess_env())
-                                break
-            finally:
-                try:
-                    os.unlink(tmp_wav)
-                except OSError:
-                    pass
-                self._preview_lock.release()
-        threading.Thread(target=_bg, daemon=True).start()
+        play_audio_preview(src, af, self._preview_lock, check_audio=True, timeout=10)
 
     def output_name(self) -> str:
         return self.name_edit.text().strip()
@@ -804,6 +1012,10 @@ class PdfOrganizerDialog(Panel):
         super().__init__("Vitarg: PDF Page & File Organizer", 520, parent)
         from pathlib import Path
         self.paths = [Path(p) for p in paths]
+        self._closed = False
+        self._next_tok = 0
+        self._next_tid = 0
+        self._bg_callbacks = {}
 
         info_lbl = QLabel(f"📄 <b>{len(self.paths)} files selected.</b> Drag items to reorder pages/files:")
         info_lbl.setWordWrap(True)
@@ -876,14 +1088,37 @@ class PdfOrganizerDialog(Panel):
         self.body.addLayout(row)
         self._update_ok_btn()
 
+    def reject(self):
+        self._closed = True
+        super().reject()
+
+    def closeEvent(self, e):
+        self._closed = True
+        super().closeEvent(e)
+
     def _update_ok_btn(self):
         if hasattr(self, "ok_btn"):
             self.ok_btn.setEnabled(self.list_widget.count() > 0)
+
+    def _run_bg(self, fn, callback):
+        self._next_tid += 1
+        tid = self._next_tid
+        task = _BgTask(tid, fn)
+        self._bg_callbacks[tid] = (task.signals, callback)
+        task.signals.done.connect(self._on_bg_done, Qt.QueuedConnection)
+        QThreadPool.globalInstance().start(task)
+
+    def _on_bg_done(self, tid: int, res, err):
+        entry = self._bg_callbacks.pop(tid, None)
+        if self._closed or not shiboken6.isValid(self) or entry is None:
+            return
+        entry[1](res, err)
 
     def _populate_list(self, paths):
         from pathlib import Path
         from .estimator import format_size
         from .tools import thumb
+        pending = []
         for p in paths:
             p = Path(p)
             sz = ""
@@ -891,27 +1126,52 @@ class PdfOrganizerDialog(Panel):
                 sz = f" ({format_size(p.stat().st_size)})"
             except Exception:
                 pass
+            self._next_tok += 1
+            tok = self._next_tok
             item = QListWidgetItem(f"📄 {p.name}{sz}")
             item.setData(Qt.UserRole, str(p))
-            sf = engine.fmt_of(p)
-            if sf in engine.IMAGE_IN:
-                try:
-                    im = thumb(p, (64, 64))
-                    item.setIcon(QPixmap.fromImage(pil_image_to_qimage(im)))
-                except Exception:
-                    pass
-            elif sf == "pdf":
-                try:
-                    fz = engine._fitz()
-                    with fz.open(str(p)) as doc:
-                        if len(doc) > 0:
-                            pix = doc[0].get_pixmap(dpi=50, alpha=False)
-                            qim = QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format_RGB888)
-                            item.setIcon(QPixmap.fromImage(qim))
-                except Exception:
-                    pass
+            item.setData(Qt.UserRole + 1, tok)
             self.list_widget.addItem(item)
+            sf = engine.fmt_of(p)
+            if sf in engine.IMAGE_IN or sf == "pdf":
+                pending.append((tok, p, sf))
         self._update_ok_btn()
+
+        for tok, p, sf in pending:
+            def _load_thumb(path=p, fmt=sf):
+                if fmt in engine.IMAGE_IN:
+                    im = thumb(path, (64, 64))
+                    try:
+                        return pil_image_to_qimage(im)
+                    finally:
+                        im.close()
+                fz = engine._fitz()
+                lock = getattr(engine, "_FITZ_LOCK", None)
+                def _render_pdf():
+                    with fz.open(str(path)) as doc:
+                        if len(doc) > 0:
+                            page = doc[0]
+                            rect = page.rect
+                            scale = min(84.0 / max(1.0, rect.width), 84.0 / max(1.0, rect.height), 2.0)
+                            pix = page.get_pixmap(matrix=fz.Matrix(scale, scale), alpha=False)
+                            samples = pix.samples
+                            return QImage(samples, pix.width, pix.height, pix.stride, QImage.Format_RGB888).copy()
+                    return None
+                if lock is not None:
+                    with lock:
+                        return _render_pdf()
+                return _render_pdf()
+
+            self._run_bg(_load_thumb, lambda qim, _err, t=tok: self._apply_thumb(t, qim))
+
+    def _apply_thumb(self, tok: int, qim):
+        if qim is None or self._closed or not shiboken6.isValid(self.list_widget):
+            return
+        for row in range(self.list_widget.count()):
+            item = self.list_widget.item(row)
+            if item is not None and item.data(Qt.UserRole + 1) == tok:
+                item.setIcon(QPixmap.fromImage(qim))
+                break
 
     def _move_up(self):
         row = self.list_widget.currentRow()
@@ -943,6 +1203,7 @@ class PdfOrganizerDialog(Panel):
         if self.list_widget.count() == 0:
             QMessageBox.warning(self, "No files", "Please keep at least one file to create a PDF.")
             return
+        self._closed = True
         super().accept()
 
     def ordered_paths(self) -> list[str]:
@@ -1013,50 +1274,99 @@ class ClipboardConvertDialog(Panel):
         save_btn.setObjectName("primary")
         save_btn.setDefault(True)
         save_btn.clicked.connect(self._do_save)
+        self._save_btn = save_btn
+        self._closed = False
+        self._saving = False
+        self._next_tid = 0
+        self._bg_callbacks = {}
         row.addWidget(cancel)
         row.addStretch(1)
         row.addWidget(save_btn)
         self.body.addLayout(row)
         self.saved_path = None
 
+    def reject(self):
+        self._closed = True
+        super().reject()
+
+    def closeEvent(self, e):
+        self._closed = True
+        super().closeEvent(e)
+
     def _browse(self):
         d = QFileDialog.getExistingDirectory(self, "Select Output Folder", self.dir_edit.text())
         if d:
             self.dir_edit.setText(d)
 
+    def _run_bg(self, fn, callback):
+        self._next_tid += 1
+        tid = self._next_tid
+        task = _BgTask(tid, fn)
+        self._bg_callbacks[tid] = (task.signals, callback)
+        task.signals.done.connect(self._on_bg_done, Qt.QueuedConnection)
+        QThreadPool.globalInstance().start(task)
+
+    def _on_bg_done(self, tid: int, res, err):
+        entry = self._bg_callbacks.pop(tid, None)
+        if self._closed or not shiboken6.isValid(self) or entry is None:
+            return
+        entry[1](res, err)
+
     def _do_save(self):
+        if self._saving:
+            return
         from pathlib import Path
         name = self.name_edit.text().strip() or "Screenshot"
         fmt = self.fmt_combo.currentText().lower()
         if name.lower().endswith(f".{fmt}"):
             name = name[:-(len(fmt) + 1)] or "Screenshot"
         out_dir = Path(self.dir_edit.text().strip() or (Path.home() / "Desktop"))
-        out_dir.mkdir(parents=True, exist_ok=True)
-        out_path = engine.unique_name(out_dir, f"{name}.{fmt}", overwrite=(self.s.overwrite == "overwrite"))
+        overwrite = (self.s.overwrite == "overwrite")
+        jpg_q = self.s.jpg_quality
+        webp_q = self.s.webp_quality
+        conv = self.qimg.convertToFormat(QImage.Format_RGBA8888)
+        raw_bytes = bytes(conv.constBits())
+        w, h, bpl = conv.width(), conv.height(), conv.bytesPerLine()
 
-        try:
+        self._saving = True
+        self._save_btn.setEnabled(False)
+        self._save_btn.setText("Saving…")
+
+        def _save_work():
             from PIL import Image
-            conv = self.qimg.convertToFormat(QImage.Format_RGBA8888)
-            raw_bytes = conv.constBits().tobytes()
-            pil_im = Image.frombytes("RGBA", (conv.width(), conv.height()), raw_bytes, "raw", "RGBA", conv.bytesPerLine(), 1)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            out_path = engine.unique_name(out_dir, f"{name}.{fmt}", overwrite=overwrite)
+            pil_im = Image.frombytes("RGBA", (w, h), raw_bytes, "raw", "RGBA", bpl, 1)
+            try:
+                if fmt == "png":
+                    pil_im.save(out_path, "PNG", optimize=True)
+                elif fmt in ("jpg", "jpeg"):
+                    engine._flatten(pil_im).save(out_path, "JPEG", quality=jpg_q)
+                elif fmt == "webp":
+                    pil_im.save(out_path, "WEBP", quality=webp_q)
+                elif fmt == "pdf":
+                    engine._flatten(pil_im).save(out_path, "PDF", resolution=150.0)
+                elif fmt == "bmp":
+                    engine._flatten(pil_im).save(out_path, "BMP")
+                else:
+                    pil_im.save(out_path)
+            finally:
+                pil_im.close()
+            return str(out_path)
 
-            if fmt == "png":
-                pil_im.save(out_path, "PNG", optimize=True)
-            elif fmt in ("jpg", "jpeg"):
-                engine._flatten(pil_im).save(out_path, "JPEG", quality=self.s.jpg_quality)
-            elif fmt == "webp":
-                pil_im.save(out_path, "WEBP", quality=self.s.webp_quality)
-            elif fmt == "pdf":
-                engine._flatten(pil_im).save(out_path, "PDF", resolution=150.0)
-            elif fmt == "bmp":
-                engine._flatten(pil_im).save(out_path, "BMP")
-            else:
-                pil_im.save(out_path)
+        self._run_bg(_save_work, self._on_save_done)
 
-            self.saved_path = str(out_path)
-            from .undo import undo_manager, notify_explorer
-            undo_manager.record("Clipboard Image", [self.saved_path])
-            notify_explorer([self.saved_path])
-            self.accept()
-        except Exception as e:
-            QMessageBox.critical(self, "Save Failed", f"Could not save clipboard image:\n{e}")
+    def _on_save_done(self, saved_path, err):
+        self._saving = False
+        if shiboken6.isValid(self._save_btn):
+            self._save_btn.setEnabled(True)
+            self._save_btn.setText("Save Image ⚡")
+        if err is not None:
+            QMessageBox.critical(self, "Save Failed", f"Could not save clipboard image:\n{err}")
+            return
+        self.saved_path = saved_path
+        from .undo import undo_manager, notify_explorer
+        undo_manager.record("Clipboard Image", [self.saved_path])
+        notify_explorer([self.saved_path])
+        self._closed = True
+        self.accept()

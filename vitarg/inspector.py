@@ -1,5 +1,6 @@
 """File Inspector: analyzes and displays detailed metadata, resolution, size, codecs, and EXIF tags."""
 from __future__ import annotations
+from contextlib import nullcontext
 import datetime, hashlib, math, os, subprocess, sys, threading
 from pathlib import Path
 from typing import Optional
@@ -8,6 +9,7 @@ from . import engine
 from .estimator import format_size
 
 try:
+    import shiboken6
     from PySide6.QtCore import Qt, QPointF, QRectF, QThread, Signal
     from PySide6.QtGui import QColor, QFont, QGuiApplication, QPainter, QPixmap
     from PySide6.QtWidgets import (QWidget, QLabel, QPushButton, QVBoxLayout, QHBoxLayout,
@@ -16,6 +18,7 @@ try:
     from .theme import Panel, PURPLE, TEXT, OPACITY
     _HAS_QT = True
 except ImportError:
+    shiboken6 = None
     _HAS_QT = False
     class Panel:
         def __init__(self, *a, **k): pass
@@ -69,17 +72,34 @@ class HashThread(QThread):
         self.finished.emit(result)
 
 
-def get_file_info(file_path: str | Path, compute_hash: bool = True) -> dict:
-    """Collect deep metadata, resolution, codecs, and format properties."""
+class _InfoThread(QThread):
+    finished = Signal(dict)
+
+    def __init__(self, path: Path, parent=None):
+        super().__init__(parent)
+        self.path = Path(path)
+        self.cancel_event = threading.Event()
+
+    def cancel(self):
+        self.cancel_event.set()
+
+    def run(self):
+        if self.cancel_event.is_set():
+            return
+        info = get_file_info(self.path, compute_hash=False)
+        if not self.cancel_event.is_set():
+            self.finished.emit(info)
+
+
+def _basic_file_info(file_path: str | Path) -> dict:
+    """Fast stat-only metadata for immediate InspectorDialog header population."""
     p = Path(file_path).resolve()
     if not p.exists():
         return {"error": f"File does not exist: {p}"}
-
     stat = p.stat()
     src_fmt = engine.fmt_of(p).lower()
     fam = engine.family(src_fmt)
-
-    info = {
+    return {
         "name": p.name,
         "path": str(p),
         "folder": str(p.parent),
@@ -90,24 +110,39 @@ def get_file_info(file_path: str | Path, compute_hash: bool = True) -> dict:
         "size_str": f"{format_size(stat.st_size)} ({stat.st_size:,} bytes)",
         "created": datetime.datetime.fromtimestamp(getattr(stat, "st_birthtime", stat.st_ctime)).strftime("%Y-%m-%d %H:%M:%S"),
         "modified": datetime.datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
-        "sha256": compute_sha256(p) if compute_hash else "Computing in background...",
+        "sha256": "Computing in background...",
         "media": {},
         "metadata": {},
     }
+
+
+def get_file_info(file_path: str | Path, compute_hash: bool = True) -> dict:
+    """Collect deep metadata, resolution, codecs, and format properties."""
+    p = Path(file_path).resolve()
+    info = _basic_file_info(p)
+    if "error" in info:
+        return info
+    if compute_hash:
+        info["sha256"] = compute_sha256(p)
+
+    src_fmt = engine.fmt_of(p).lower()
+    fam = engine.family(src_fmt)
+    fitz_lock = getattr(engine, "_FITZ_LOCK", None) or nullcontext()
 
     # Image info
     if fam == "image" or src_fmt in ("png", "jpg", "jpeg", "webp", "bmp", "tiff", "ico", "heic", "svg"):
         try:
             if src_fmt == "svg":
                 fz = engine._fitz()
-                with fz.open(str(p)) as doc:
-                    if len(doc) > 0:
-                        w = max(1, int(round(doc[0].rect.width)))
-                        h = max(1, int(round(doc[0].rect.height)))
-                        gcd = math.gcd(w, h)
-                        info["media"]["Dimensions"] = f"{w} × {h} px (vector)"
-                        info["media"]["Aspect Ratio"] = f"{w // gcd}:{h // gcd}" if gcd > 0 else "N/A"
-                        info["media"]["Format Spec"] = "Scalable Vector Graphics (SVG)"
+                with fitz_lock:
+                    with fz.open(str(p)) as doc:
+                        if len(doc) > 0:
+                            w = max(1, int(round(doc[0].rect.width)))
+                            h = max(1, int(round(doc[0].rect.height)))
+                            gcd = math.gcd(w, h)
+                            info["media"]["Dimensions"] = f"{w} × {h} px (vector)"
+                            info["media"]["Aspect Ratio"] = f"{w // gcd}:{h // gcd}" if gcd > 0 else "N/A"
+                            info["media"]["Format Spec"] = "Scalable Vector Graphics (SVG)"
             else:
                 if src_fmt == "heic":
                     try:
@@ -133,14 +168,15 @@ def get_file_info(file_path: str | Path, compute_hash: bool = True) -> dict:
                     if hasattr(im, "n_frames"):
                         info["media"]["Frames"] = str(im.n_frames)
 
-                    # EXIF tags
-                    ex = im.getexif()
-                    if ex:
-                        for tag_id, val in ex.items():
-                            tag_name = ExifTags.TAGS.get(tag_id, str(tag_id))
-                            if isinstance(val, (bytes, bytearray)):
-                                continue
-                            info["metadata"][str(tag_name)] = str(val)
+                    # EXIF tags: skip getexif() on PNGs lacking EXIF/XMP chunks (avoids full PNG pixel decode)
+                    if im.format != "PNG" or any(k in im.info for k in ("exif", "eXIf", "XML:com.adobe.xmp")):
+                        ex = im.getexif()
+                        if ex:
+                            for tag_id, val in ex.items():
+                                tag_name = ExifTags.TAGS.get(tag_id, str(tag_id))
+                                if isinstance(val, (bytes, bytearray)):
+                                    continue
+                                info["metadata"][str(tag_name)] = str(val)
         except Exception as e:
             info["media"]["Error"] = f"Image analysis failed: {e}"
 
@@ -168,13 +204,25 @@ def get_file_info(file_path: str | Path, compute_hash: bool = True) -> dict:
     # PDF info
     if src_fmt == "pdf":
         try:
-            fz = engine._fitz()
-            with fz.open(p) as doc:
-                info["media"]["Page Count"] = str(len(doc))
-                info["media"]["PDF Version"] = str(doc.metadata.get("format", "PDF"))
-                for k, v in doc.metadata.items():
+            if hasattr(engine, "read_pdf_info"):
+                pdf_meta = engine.read_pdf_info(p)
+                info["media"]["Page Count"] = str(pdf_meta.get("pages", 0))
+                if pdf_meta.get("encrypted"):
+                    info["media"]["Encrypted"] = "Yes"
+                if pdf_meta.get("format"):
+                    info["media"]["PDF Version"] = str(pdf_meta["format"])
+                for k, v in (pdf_meta.get("metadata") or {}).items():
                     if v and str(v).strip():
-                        info["metadata"][k.capitalize()] = str(v)
+                        info["metadata"][str(k)] = str(v)
+            else:
+                fz = engine._fitz()
+                with fitz_lock:
+                    with fz.open(p) as doc:
+                        info["media"]["Page Count"] = str(len(doc))
+                        info["media"]["PDF Version"] = str(doc.metadata.get("format", "PDF"))
+                        for k, v in doc.metadata.items():
+                            if v and str(v).strip():
+                                info["metadata"][k.capitalize()] = str(v)
         except Exception:
             try:
                 import pypdf
@@ -196,8 +244,10 @@ class InspectorDialog(Panel):
     def __init__(self, file_path: str | Path, parent=None):
         super().__init__("File Inspector", 560, parent)
         self.file_path = Path(file_path)
+        self._closed = False
         self.hash_thread: Optional[HashThread] = None
-        self.info = get_file_info(self.file_path, compute_hash=False)
+        self._info_thread: Optional[_InfoThread] = None
+        self.info = _basic_file_info(self.file_path)
 
         # File header card
         header_card = QWidget()
@@ -247,22 +297,19 @@ class InspectorDialog(Panel):
         tab_media = QWidget()
         t_lay2 = QVBoxLayout(tab_media)
         t_lay2.setContentsMargins(8, 8, 8, 8)
-        media_items = list(self.info.get("media", {}).items())
-        if not media_items:
-            media_items = [("Status", "No audio/video or graphic streams detected")]
-        table2 = self._make_table(media_items)
-        t_lay2.addWidget(table2)
+        is_file = self.file_path.is_file()
+        init_media = [("Status", "Analyzing media & resolution…")] if is_file else [("Status", "No audio/video or graphic streams detected")]
+        self._media_table = self._make_table(init_media)
+        t_lay2.addWidget(self._media_table)
         self.tabs.addTab(tab_media, "Media & Resolution")
 
         # 3. Metadata & Tags Tab
         tab_tags = QWidget()
         t_lay3 = QVBoxLayout(tab_tags)
         t_lay3.setContentsMargins(8, 8, 8, 8)
-        tag_items = list(self.info.get("metadata", {}).items())
-        if not tag_items:
-            tag_items = [("Metadata", "No embedded EXIF or document tags found")]
-        table3 = self._make_table(tag_items)
-        t_lay3.addWidget(table3)
+        init_tags = [("Metadata", "Scanning EXIF & tags…")] if is_file else [("Metadata", "No embedded EXIF or document tags found")]
+        self._tags_table = self._make_table(init_tags)
+        t_lay3.addWidget(self._tags_table)
         self.tabs.addTab(tab_tags, "EXIF & Tags")
 
         self.body.addWidget(self.tabs)
@@ -287,21 +334,43 @@ class InspectorDialog(Panel):
         btn_row.addWidget(close_btn)
         self.body.addLayout(btn_row)
 
-        if _HAS_QT and self.file_path.is_file():
+        if _HAS_QT and is_file:
+            self._info_thread = _InfoThread(self.file_path, parent=self)
+            self._info_thread.finished.connect(self._on_info_computed)
+            self._info_thread.start()
+
             self.hash_thread = HashThread(self.file_path, parent=self)
             self.hash_thread.finished.connect(self._on_hash_computed)
             self.hash_thread.start()
 
+    def _on_info_computed(self, full_info: dict):
+        if self._closed or (shiboken6 is not None and not shiboken6.isValid(self)):
+            return
+        if not full_info or "error" in full_info:
+            return
+        self.info["media"] = full_info.get("media", {})
+        self.info["metadata"] = full_info.get("metadata", {})
+        media_items = list(self.info["media"].items()) or [("Status", "No audio/video or graphic streams detected")]
+        tag_items = list(self.info["metadata"].items()) or [("Metadata", "No embedded EXIF or document tags found")]
+        if shiboken6 is None or shiboken6.isValid(self._media_table):
+            self._fill_table(self._media_table, media_items)
+        if shiboken6 is None or shiboken6.isValid(self._tags_table):
+            self._fill_table(self._tags_table, tag_items)
+
     def _on_hash_computed(self, digest: str):
+        if self._closed or (shiboken6 is not None and not shiboken6.isValid(self)):
+            return
         self.info["sha256"] = digest
         if hasattr(self, "_sha_item") and self._sha_item is not None:
             self._sha_item.setText(digest)
             self._sha_item.setToolTip(digest)
 
     def _stop_hash_thread(self):
-        if hasattr(self, "hash_thread") and self.hash_thread and self.hash_thread.isRunning():
-            self.hash_thread.cancel()
-            self.hash_thread.wait(1000)
+        self._closed = True
+        for thr in (getattr(self, "hash_thread", None), getattr(self, "_info_thread", None)):
+            if thr and thr.isRunning():
+                thr.cancel()
+                thr.wait(1000)
 
     def closeEvent(self, e):
         self._stop_hash_thread()
@@ -314,6 +383,18 @@ class InspectorDialog(Panel):
     def accept(self):
         self._stop_hash_thread()
         super().accept()
+
+    def _fill_table(self, tbl: QTableWidget, items: list[tuple[str, str]]) -> None:
+        tbl.setRowCount(len(items))
+        for r, (k, v) in enumerate(items):
+            k_item = QTableWidgetItem(str(k))
+            k_item.setFlags(k_item.flags() & ~Qt.ItemIsEditable)
+            k_item.setForeground(QColor("#A0A0AB"))
+            v_item = QTableWidgetItem(str(v))
+            v_item.setFlags(v_item.flags() & ~Qt.ItemIsEditable)
+            v_item.setToolTip(str(v))
+            tbl.setItem(r, 0, k_item)
+            tbl.setItem(r, 1, v_item)
 
     def _make_table(self, items: list[tuple[str, str]]) -> QTableWidget:
         tbl = QTableWidget(len(items), 2)
@@ -329,15 +410,7 @@ class InspectorDialog(Panel):
             QTableWidget::item:alternate { background: rgba(255, 255, 255, 0.03); }
             QHeaderView::section { background: rgba(0, 0, 0, 0.4); color: #7C3AED; font-weight: bold; border: none; padding: 4px; }
         """)
-        for r, (k, v) in enumerate(items):
-            k_item = QTableWidgetItem(str(k))
-            k_item.setFlags(k_item.flags() & ~Qt.ItemIsEditable)
-            k_item.setForeground(QColor("#A0A0AB"))
-            v_item = QTableWidgetItem(str(v))
-            v_item.setFlags(v_item.flags() & ~Qt.ItemIsEditable)
-            v_item.setToolTip(str(v))
-            tbl.setItem(r, 0, k_item)
-            tbl.setItem(r, 1, v_item)
+        self._fill_table(tbl, items)
         tbl.setFixedHeight(230)
         return tbl
 

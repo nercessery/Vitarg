@@ -1,6 +1,10 @@
+#ifndef AppVersion
+  #define AppVersion "1.0.7"
+#endif
+
 [Setup]
 AppName=Vitarg
-AppVersion=1.0.6
+AppVersion={#AppVersion}
 DefaultDirName={autopf}\Vitarg
 DefaultGroupName=Vitarg
 OutputDir=..\dist
@@ -42,14 +46,13 @@ Root: HKCU; Subkey: "Software\Classes\DesktopBackground\shell\Vitarg"; ValueType
 Root: HKCU; Subkey: "Software\Classes\DesktopBackground\shell\Vitarg\command"; ValueType: string; ValueName: ""; ValueData: """{app}\Vitarg.exe"" --select ""%V"""; Tasks: contextmenu; Flags: uninsdeletekey
 
 [Files]
-Source: "..\dist\Vitarg\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion
+Source: "..\dist\Vitarg\*"; DestDir: "{app}"; Excludes: "\tools,\tools\*,\assets,\assets\*"; Flags: recursesubdirs ignoreversion
 Source: "..\assets\vitarg.ico"; DestDir: "{app}\assets"; Flags: ignoreversion
 Source: "..\assets\vitarg.png"; DestDir: "{app}\assets"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\Vitarg"; Filename: "{app}\Vitarg.exe"; IconFilename: "{app}\assets\vitarg.ico"
 Name: "{group}\Uninstall Vitarg"; Filename: "{uninstallexe}"
-Name: "{autostartmenu}\Vitarg"; Filename: "{app}\Vitarg.exe"; IconFilename: "{app}\assets\vitarg.ico"
 Name: "{autodesktop}\Vitarg"; Filename: "{app}\Vitarg.exe"; IconFilename: "{app}\assets\vitarg.ico"; Tasks: desktopicon
 
 [Run]

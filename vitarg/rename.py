@@ -1,6 +1,6 @@
 """Auto-rename and custom naming utilities for Vitarg."""
 from __future__ import annotations
-import datetime, re
+import datetime, os, re, sys
 from pathlib import Path
 
 
@@ -74,6 +74,10 @@ def apply_custom_rename(created_paths: list[str], custom_name: str, start_index:
     if not custom_name or not custom_name.strip():
         return created_paths
 
+    def _key(n: str) -> str:
+        return n.lower() if sys.platform == "win32" else n
+
+    dir_entries: dict[Path, set[str]] = {}
     new_paths = []
     for i, p_str in enumerate(created_paths, start=start_index):
         p = Path(p_str)
@@ -94,22 +98,40 @@ def apply_custom_rename(created_paths: list[str], custom_name: str, start_index:
             new_paths.append(str(p))
             continue
 
-        # Avoid collision with other existing files
-        counter = 2
-        is_targz = target.name.lower().endswith(".tar.gz")
-        stem = target.name[:-7] if is_targz else target.stem
-        while target.exists() and target != p:
-            if is_targz:
-                target = p.parent / f"{stem}_{counter:02d}.tar.gz"
-            else:
-                target = p.parent / f"{stem}_{counter:02d}{ext}"
-            counter += 1
+        # Avoid collision with other existing files using lazy per-parent scandir cache
+        existing = dir_entries.get(p.parent)
+        collides = (_key(target.name) in existing) if existing is not None else target.exists()
+        if collides and target != p:
+            if existing is None:
+                try:
+                    existing = {_key(e.name) for e in os.scandir(p.parent)}
+                except OSError:
+                    existing = None
+                if existing is not None:
+                    dir_entries[p.parent] = existing
+            counter = 2
+            is_targz = target.name.lower().endswith(".tar.gz")
+            stem = target.name[:-7] if is_targz else target.stem
+            while True:
+                cand_name = f"{stem}_{counter:02d}.tar.gz" if is_targz else f"{stem}_{counter:02d}{ext}"
+                cand = p.parent / cand_name
+                if existing is not None:
+                    if _key(cand_name) not in existing:
+                        target = cand
+                        break
+                elif not cand.exists() or cand == p:
+                    target = cand
+                    break
+                counter += 1
 
         try:
             try:
                 p.replace(target)
             except OSError:
                 p.rename(target)
+            if p.parent in dir_entries:
+                dir_entries[p.parent].discard(_key(p.name))
+                dir_entries[p.parent].add(_key(target.name))
             new_paths.append(str(target))
         except Exception:
             new_paths.append(p_str)

@@ -370,14 +370,28 @@ def set_context_menu(enabled: bool) -> bool:
             (winreg.HKEY_CURRENT_USER, r"Software\Classes\DesktopBackground\shell\Vitarg", f'{exe} --select "%V"'),
         ]
 
+        def _reg_value_matches(root, subkey: str, val_name: str, expected: str) -> bool:
+            try:
+                with winreg.OpenKey(root, subkey, 0, winreg.KEY_READ) as rk:
+                    val, rtype = winreg.QueryValueEx(rk, val_name)
+                    return rtype == winreg.REG_SZ and val == expected
+            except OSError:
+                return False
+
         try:
             if enabled:
                 for root, key_path, cmd in targets:
-                    with winreg.CreateKey(root, key_path) as k:
-                        winreg.SetValueEx(k, "", 0, winreg.REG_SZ, "Convert with Vitarg")
-                        winreg.SetValueEx(k, "Icon", 0, winreg.REG_SZ, icon_arg)
-                    with winreg.CreateKey(root, key_path + r"\command") as k:
-                        winreg.SetValueEx(k, "", 0, winreg.REG_SZ, cmd)
+                    if not (
+                        _reg_value_matches(root, key_path, "", "Convert with Vitarg")
+                        and _reg_value_matches(root, key_path, "Icon", icon_arg)
+                    ):
+                        with winreg.CreateKey(root, key_path) as k:
+                            winreg.SetValueEx(k, "", 0, winreg.REG_SZ, "Convert with Vitarg")
+                            winreg.SetValueEx(k, "Icon", 0, winreg.REG_SZ, icon_arg)
+                    cmd_path = key_path + r"\command"
+                    if not _reg_value_matches(root, cmd_path, "", cmd):
+                        with winreg.CreateKey(root, cmd_path) as k:
+                            winreg.SetValueEx(k, "", 0, winreg.REG_SZ, cmd)
                 return True
             else:
                 for root, key_path, _ in targets:

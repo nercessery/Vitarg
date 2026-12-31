@@ -3,17 +3,34 @@ On Linux, strictly ignores Windows .exe / .msi installers and Windows delta .zip
 and only selects native Linux packages (.tar.gz, .AppImage, .deb, .rpm).
 """
 from __future__ import annotations
-import hashlib, json, os, platform, re, shlex, shutil, stat, subprocess, sys, tarfile, tempfile, threading, time, zipfile
+import fnmatch, hashlib, http.client, json, os, platform, re, shlex, shutil, stat, subprocess, sys, tarfile, tempfile, threading, time, zipfile
 from pathlib import Path
 from typing import Optional
 import urllib.request
 import urllib.error
 
 from . import engine, __version__
+from .settings import Settings
 
 GITHUB_REPOS = ["nercessery/Vitarg"]
 USER_AGENT = f"Vitarg-App/{__version__}"
 WINDOWS_EXTS = (".exe", ".msi", ".bat", ".cmd", ".ps1", ".vbs", ".dll")
+MAX_DOWNLOAD_BYTES = 1024 * 1024 * 1024  # 1 GiB
+MAX_DELTA_ENTRIES = 20_000
+MAX_DELTA_BYTES = 1024 * 1024 * 1024     # 1 GiB
+UPDATE_CACHE_TTL = 3600                  # 1 hour
+
+_STALE_TEMP_PATTERNS = (
+    "Vitarg*.exe",
+    "Vitarg-*.zip",
+    "Vitarg-*.tar.gz",
+    "vitarg_staged*",
+    "vitarg_linux_upd_*",
+    "vitarg_apply_linux_update*.sh",
+    "vitarg_apply_delta.bat",
+    "vitarg_stale_*.txt",
+    "Vitarg*.part",
+)
 
 
 def _install_root() -> Path:
@@ -136,20 +153,26 @@ def generate_manifest(app_root: Path, version: str = __version__) -> dict:
         "generated_at": int(time.time()),
         "files": {},
     }
-    for item in sorted(app_root.rglob("*")):
-        if not item.is_file():
-            continue
-        rel = str(item.relative_to(app_root)).replace("\\", "/")
-        if any(part.startswith((".", "__pycache__")) for part in rel.split("/")):
-            continue
-        if sys.platform != "win32" and item.suffix.lower() in WINDOWS_EXTS:
-            continue
-        try:
-            sz = item.stat().st_size
-            sha = compute_file_sha256(item)
-            manifest["files"][rel] = {"size": sz, "sha256": sha}
-        except Exception:
-            pass
+    is_junction = getattr(os.path, "isjunction", None)
+    for root, dirs, files in os.walk(app_root, followlinks=False):
+        dirs[:] = sorted(
+            d for d in dirs
+            if not d.startswith((".", "__pycache__"))
+            and not (is_junction and is_junction(os.path.join(root, d)))
+        )
+        for fn in sorted(files):
+            if fn.startswith("."):
+                continue
+            item = Path(root) / fn
+            if sys.platform != "win32" and item.suffix.lower() in WINDOWS_EXTS:
+                continue
+            rel = item.relative_to(app_root).as_posix()
+            try:
+                sz = item.stat().st_size
+                sha = compute_file_sha256(item)
+                manifest["files"][rel] = {"size": sz, "sha256": sha}
+            except OSError:
+                pass
     return manifest
 
 
@@ -195,12 +218,17 @@ def diff_local_with_manifest(app_root: Path, manifest: dict) -> dict:
     stale_files = []
     internal_dir = app_root / "_internal"
     if internal_dir.exists():
-        for item in internal_dir.rglob("*"):
-            if not item.is_file():
-                continue
-            rel_str = str(item.relative_to(app_root)).replace("\\", "/")
-            if rel_str not in files_map:
-                stale_files.append(rel_str)
+        is_junction = getattr(os.path, "isjunction", None)
+        for root, dirs, files in os.walk(internal_dir, followlinks=False):
+            dirs[:] = [
+                d for d in dirs
+                if not (is_junction and is_junction(os.path.join(root, d)))
+            ]
+            for fn in files:
+                item = Path(root) / fn
+                rel_str = item.relative_to(app_root).as_posix()
+                if rel_str not in files_map:
+                    stale_files.append(rel_str)
 
     return {
         "tools_intact": tools_intact,
@@ -217,28 +245,78 @@ def clean_stale_temp_installers(max_age_seconds: int = 1800) -> int:
     temp_dir = Path(tempfile.gettempdir())
     now = time.time()
     removed = 0
-    patterns = (
-        "Vitarg-Setup*.exe", "Vitarg*.exe", "Vitarg-*.zip", "Vitarg-*.tar.gz",
-        "vitarg_staged*", "vitarg_linux_upd_*", "vitarg_apply_linux_update*.sh",
-    )
-    for pat in patterns:
-        for p in temp_dir.glob(pat):
-            try:
-                is_exe_on_linux = (sys.platform != "win32" and p.suffix.lower() in WINDOWS_EXTS)
-                if is_exe_on_linux or (now - p.stat().st_mtime) > max_age_seconds:
-                    if p.is_dir():
-                        shutil.rmtree(p, ignore_errors=True)
-                    else:
-                        p.unlink(missing_ok=True)
-                    removed += 1
-            except Exception:
-                pass
+    try:
+        with os.scandir(temp_dir) as it:
+            for entry in it:
+                name = entry.name
+                if not any(fnmatch.fnmatch(name, pat) for pat in _STALE_TEMP_PATTERNS):
+                    continue
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                    is_exe_on_linux = (
+                        sys.platform != "win32"
+                        and Path(name).suffix.lower() in WINDOWS_EXTS
+                    )
+                    if is_exe_on_linux or (now - st.st_mtime) > max_age_seconds:
+                        if entry.is_dir(follow_symlinks=False):
+                            shutil.rmtree(entry.path, ignore_errors=True)
+                        else:
+                            os.unlink(entry.path)
+                        removed += 1
+                except OSError:
+                    pass
+    except OSError:
+        pass
     return removed
 
 
-def check_github_update_detailed(current_version: str) -> tuple[Optional[dict], str]:
+def _update_cache_path() -> Path:
+    return Settings.path().parent / "update_cache.json"
+
+
+def _load_update_cache(cache_key: list) -> Optional[dict]:
+    path = _update_cache_path()
+    try:
+        if path.is_file():
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("key") == cache_key:
+                return data
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _save_update_cache(payload: dict) -> None:
+    path = _update_cache_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".update_cache.{os.getpid()}.{threading.get_ident()}.tmp")
+        tmp.write_text(json.dumps(payload), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def check_github_update_detailed(current_version: str, interactive: bool = False) -> tuple[Optional[dict], str]:
     """Check GitHub API for a newer release. Returns (release_dict or None, status_message)."""
     cur_v = parse_semver(current_version)
+    if sys.platform == "win32":
+        has_local_tools = bool(
+            engine.find_tool("ffmpeg")
+            and engine.find_tool("ffprobe")
+            and engine.find_tool("pandoc")
+        )
+    else:
+        has_local_tools = False
+
+    cache_key = [current_version, sys.platform, has_local_tools]
+    cached = _load_update_cache(cache_key)
+    if not interactive and cached is not None:
+        checked_at = cached.get("checked_at", 0)
+        if isinstance(checked_at, (int, float)) and (time.time() - checked_at) < UPDATE_CACHE_TTL:
+            if "status" in cached:
+                return cached.get("release"), cached.get("status", "")
+
     headers = {
         "User-Agent": USER_AGENT,
         "Accept": "application/vnd.github+json",
@@ -247,14 +325,18 @@ def check_github_update_detailed(current_version: str) -> tuple[Optional[dict], 
     for repo in GITHUB_REPOS:
         endpoints = [
             f"https://api.github.com/repos/{repo}/releases/latest",
-            f"https://api.github.com/repos/{repo}/releases",
+            f"https://api.github.com/repos/{repo}/releases?per_page=1",
         ]
         for url in endpoints:
+            req_headers = dict(headers)
+            if cached is not None and cached.get("url") == url and cached.get("etag"):
+                req_headers["If-None-Match"] = cached["etag"]
             try:
-                req = urllib.request.Request(url, headers=headers)
+                req = urllib.request.Request(url, headers=req_headers)
                 with urllib.request.urlopen(req, timeout=10) as resp:
                     if resp.status == 200:
                         raw = json.loads(resp.read().decode("utf-8"))
+                        etag = resp.headers.get("ETag", "")
                         if isinstance(raw, list):
                             published = [r for r in raw if not r.get("draft")]
                             if not published:
@@ -269,6 +351,7 @@ def check_github_update_detailed(current_version: str) -> tuple[Optional[dict], 
                         if remote_v > cur_v:
                             assets = data.get("assets", [])
                             manifest_asset = None
+                            sha256sums_asset = None
                             app_zip_asset = None
                             setup_asset = None
 
@@ -277,6 +360,8 @@ def check_github_update_detailed(current_version: str) -> tuple[Optional[dict], 
                                     name = a.get("name", "").lower()
                                     if name == "manifest.json":
                                         manifest_asset = a
+                                    elif name == "sha256sums.txt":
+                                        sha256sums_asset = a
                                     elif name in ("vitarg-app.zip", "vitarg-update.zip") or name.endswith("-app.zip"):
                                         app_zip_asset = a
                                     elif ("setup" in name or "vitarg" in name) and name.endswith(".exe"):
@@ -287,7 +372,6 @@ def check_github_update_detailed(current_version: str) -> tuple[Optional[dict], 
                                             setup_asset = a
                                             break
 
-                                has_local_tools = bool(engine.find_tool("ffmpeg") and engine.find_tool("ffprobe"))
                                 is_delta = False
                                 chosen_asset = None
                                 if app_zip_asset and has_local_tools:
@@ -309,6 +393,9 @@ def check_github_update_detailed(current_version: str) -> tuple[Optional[dict], 
                                     if name == "manifest.json":
                                         manifest_asset = a
                                         continue
+                                    if name == "sha256sums.txt":
+                                        sha256sums_asset = a
+                                        continue
                                     if _is_linux_compatible_asset(name) and not any(tok in name for tok in wrong_arch_tokens):
                                         linux_candidates.append(a)
 
@@ -325,7 +412,7 @@ def check_github_update_detailed(current_version: str) -> tuple[Optional[dict], 
                                 chosen_asset = setup_asset
 
                             if chosen_asset:
-                                return {
+                                rel = {
                                     "repo": repo,
                                     "version": tag,
                                     "name": data.get("name") or f"Vitarg {tag}",
@@ -335,14 +422,33 @@ def check_github_update_detailed(current_version: str) -> tuple[Optional[dict], 
                                     "size": chosen_asset.get("size", 0),
                                     "is_delta": is_delta,
                                     "manifest_url": manifest_asset.get("browser_download_url") if manifest_asset else None,
+                                    "sha256sums_url": sha256sums_asset.get("browser_download_url") if sha256sums_asset else None,
                                     "setup_url": setup_asset.get("browser_download_url") if setup_asset else None,
-                                }, f"New release {tag} available!"
+                                }
+                                msg = f"New release {tag} available!"
                             else:
                                 expected = ".exe" if sys.platform == "win32" else "Linux (.tar.gz / .AppImage)"
-                                return None, f"Release {tag} found, but no {expected} package is attached to this release."
+                                rel = None
+                                msg = f"Release {tag} found, but no {expected} package is attached to this release."
                         else:
-                            return None, f"You are up to date (Latest release: {tag})."
+                            rel = None
+                            msg = f"You are up to date (Latest release: {tag})."
+
+                        _save_update_cache({
+                            "key": cache_key,
+                            "url": url,
+                            "etag": etag,
+                            "checked_at": time.time(),
+                            "release": rel,
+                            "status": msg,
+                        })
+                        return rel, msg
             except urllib.error.HTTPError as e:
+                if e.code == 304 and cached is not None:
+                    updated_cache = dict(cached)
+                    updated_cache["checked_at"] = time.time()
+                    _save_update_cache(updated_cache)
+                    return cached.get("release"), cached.get("status", "")
                 if e.code == 404:
                     last_err = f"No public releases found yet on {repo}."
                 elif e.code == 403:
@@ -357,25 +463,24 @@ def check_github_update_detailed(current_version: str) -> tuple[Optional[dict], 
     return None, (last_err or "No releases found on GitHub.")
 
 
-def check_github_update(current_version: str) -> Optional[dict]:
-    """Backward-compatible helper returning release dict or None."""
-    rel, _ = check_github_update_detailed(current_version)
-    return rel
-
-
 class UpdateCheckThread(QThread):
     finished_check = Signal(object, str)
 
-    def __init__(self, current_version: str, parent=None):
+    def __init__(self, current_version: str, parent=None, interactive: bool = False):
         super().__init__(parent)
         self.current_version = current_version
+        self.interactive = interactive
 
     def run(self):
         try:
-            rel, msg = check_github_update_detailed(self.current_version)
+            rel, msg = check_github_update_detailed(self.current_version, interactive=self.interactive)
             self.finished_check.emit(rel, msg)
         except Exception as e:
             self.finished_check.emit(None, f"Update check failed: {e}")
+
+
+class _DownloadFatalError(Exception):
+    """Non-retryable download error (size cap, HTTP 4xx, etc.)."""
 
 
 class DownloadThread(QThread):
@@ -405,30 +510,214 @@ class DownloadThread(QThread):
                 return
 
         target = Path(tempfile.gettempdir()) / safe_name
+        part = target.with_name(target.name + ".part")
+        max_retries = 3
+        block_size = 65536
+        headers = {"User-Agent": USER_AGENT}
+        last_err = "Download failed"
+
+        for attempt in range(max_retries + 1):
+            if self._cancelled:
+                part.unlink(missing_ok=True)
+                self.failed.emit("Download cancelled")
+                return
+            part.unlink(missing_ok=True)
+            try:
+                req = urllib.request.Request(self.url, headers=headers)
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    total_raw = resp.headers.get("Content-Length")
+                    total = int(total_raw) if total_raw and total_raw.isdigit() else 0
+                    if total > MAX_DOWNLOAD_BYTES:
+                        raise _DownloadFatalError(f"Download exceeds maximum allowed size ({total} bytes).")
+                    downloaded = 0
+                    last_emit = 0.0
+                    last_pct = -1
+                    with open(part, "wb") as f:
+                        while True:
+                            if self._cancelled:
+                                part.unlink(missing_ok=True)
+                                self.failed.emit("Download cancelled")
+                                return
+                            chunk = resp.read(block_size)
+                            if not chunk:
+                                break
+                            downloaded += len(chunk)
+                            if downloaded > MAX_DOWNLOAD_BYTES:
+                                raise _DownloadFatalError("Download stream exceeded maximum allowed size.")
+                            f.write(chunk)
+                            now = time.monotonic()
+                            frac = (downloaded / total) if total > 0 else 0.5
+                            pct = int(frac * 100)
+                            if (now - last_emit) >= 0.1 or pct != last_pct:
+                                self.progress.emit(frac, downloaded, total)
+                                last_emit = now
+                                last_pct = pct
+
+                final_frac = min(1.0, downloaded / total) if total > 0 else 1.0
+                if last_pct != int(final_frac * 100) or final_frac >= 1.0:
+                    self.progress.emit(final_frac, downloaded, total)
+                os.replace(part, target)
+                self.finished.emit(str(target))
+                return
+            except _DownloadFatalError as e:
+                part.unlink(missing_ok=True)
+                target.unlink(missing_ok=True)
+                self.failed.emit(str(e))
+                return
+            except urllib.error.HTTPError as e:
+                part.unlink(missing_ok=True)
+                last_err = str(e)
+                if e.code not in (408, 429, 500, 502, 503, 504) or attempt >= max_retries:
+                    target.unlink(missing_ok=True)
+                    self.failed.emit(last_err)
+                    return
+            except (urllib.error.URLError, TimeoutError, http.client.HTTPException, OSError) as e:
+                part.unlink(missing_ok=True)
+                last_err = str(e)
+                if attempt >= max_retries:
+                    target.unlink(missing_ok=True)
+                    self.failed.emit(last_err)
+                    return
+            except Exception as e:
+                part.unlink(missing_ok=True)
+                target.unlink(missing_ok=True)
+                self.failed.emit(str(e))
+                return
+
+            # Bounded cooperative sleep before transient retry
+            delay_steps = int(min(1.0 * (attempt + 1), 2.0) / 0.1)
+            for _ in range(delay_steps):
+                if self._cancelled:
+                    part.unlink(missing_ok=True)
+                    self.failed.emit("Download cancelled")
+                    return
+                time.sleep(0.1)
+
+        part.unlink(missing_ok=True)
+        target.unlink(missing_ok=True)
+        self.failed.emit(last_err)
+
+
+def _parse_sha256sums(text: str) -> dict[str, str]:
+    """Parse sha256sum-formatted text into {lowercase_name: lowercase_sha256}."""
+    sums: dict[str, str] = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        m = re.match(r"^([0-9a-fA-F]{64})\s+[* ]?(.+)$", line)
+        if not m:
+            continue
+        digest = m.group(1).lower()
+        raw_name = m.group(2).strip()
+        sums[raw_name.lower()] = digest
+        sums[Path(raw_name).name.lower()] = digest
+    return sums
+
+
+def _verify_download_sha256(dl_p: Path, sha256sums_url: Optional[str], asset_name: Optional[str] = None) -> None:
+    """Fail-closed SHA-256 verification against SHA256SUMS.txt when sha256sums_url is provided."""
+    if not sha256sums_url:
+        return
+    try:
+        req = urllib.request.Request(sha256sums_url, headers={"User-Agent": USER_AGENT})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            if resp.status != 200:
+                raise RuntimeError(f"HTTP {resp.status} fetching SHA256SUMS.txt")
+            raw = resp.read(1024 * 1024 + 1)
+            if len(raw) > 1024 * 1024:
+                raise RuntimeError("SHA256SUMS.txt exceeds 1 MiB safety limit")
+            sums = _parse_sha256sums(raw.decode("utf-8", errors="replace"))
+    except Exception as e:
+        raise RuntimeError(f"Could not verify update checksum (SHA256SUMS.txt): {e}") from e
+
+    lookup_names = []
+    if asset_name:
+        lookup_names.append(asset_name.strip().lower())
+        lookup_names.append(Path(asset_name).name.lower())
+    lookup_names.append(dl_p.name.lower())
+
+    expected = next((sums[n] for n in lookup_names if n in sums), None)
+    if not expected:
+        raise RuntimeError(f"SHA256SUMS.txt does not contain a checksum for '{asset_name or dl_p.name}'.")
+
+    actual = compute_file_sha256(dl_p).lower()
+    if not actual or actual != expected:
+        raise RuntimeError(f"SHA-256 checksum mismatch for {dl_p.name}.")
+
+
+def _safe_extract_delta_zip(zip_path: Path, staging_dir: Path) -> None:
+    """Bounded member-by-member extraction of a Windows delta zip into staging_dir."""
+    root_resolved = staging_dir.resolve()
+    total_bytes = 0
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        infos = zf.infolist()
+        if len(infos) > MAX_DELTA_ENTRIES:
+            raise RuntimeError(f"Delta archive exceeds entry limit ({len(infos)} > {MAX_DELTA_ENTRIES}).")
+        for info in infos:
+            raw_name = info.filename
+            if not raw_name:
+                continue
+            norm_name = raw_name.replace("\\", "/")
+            if norm_name.startswith("/") or os.path.splitdrive(raw_name)[0]:
+                raise RuntimeError(f"Unsafe absolute path in delta archive: {raw_name}")
+            parts = Path(norm_name).parts
+            if ".." in parts:
+                raise RuntimeError(f"Unsafe path traversal in delta archive: {raw_name}")
+            # Reject symlinks encoded in POSIX external attributes
+            if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+                raise RuntimeError(f"Syms/links are not permitted in delta archive: {raw_name}")
+
+            dest = (staging_dir / norm_name).resolve()
+            try:
+                dest.relative_to(root_resolved)
+            except ValueError as e:
+                raise RuntimeError(f"Delta archive entry escapes staging directory: {raw_name}") from e
+
+            if info.is_dir():
+                dest.mkdir(parents=True, exist_ok=True)
+                continue
+
+            if info.file_size > MAX_DELTA_BYTES or (total_bytes + info.file_size) > MAX_DELTA_BYTES:
+                raise RuntimeError("Delta archive uncompressed size exceeds 1 GiB safety limit.")
+
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info, "r") as src_f, open(dest, "wb") as dst_f:
+                while chunk := src_f.read(65536):
+                    total_bytes += len(chunk)
+                    if total_bytes > MAX_DELTA_BYTES:
+                        raise RuntimeError("Delta archive stream exceeded 1 GiB safety limit.")
+                    dst_f.write(chunk)
+
+
+def _fetch_stale_internal_files(target_dir: Path, manifest_url: Optional[str]) -> list[Path]:
+    """Fetch remote manifest.json and return validated stale _internal file paths to prune."""
+    if not manifest_url:
+        return []
+    req = urllib.request.Request(manifest_url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        if resp.status != 200:
+            return []
+        raw = resp.read(16 * 1024 * 1024 + 1)
+        if len(raw) > 16 * 1024 * 1024:
+            return []
+    manifest_data = json.loads(raw.decode("utf-8"))
+    if not isinstance(manifest_data, dict) or not isinstance(manifest_data.get("files"), dict):
+        return []
+    diff = diff_local_with_manifest(target_dir, manifest_data)
+    internal_root = (target_dir / "_internal").resolve()
+    stale_paths: list[Path] = []
+    for rel_str in diff.get("stale_files", []):
+        if not rel_str.startswith("_internal/"):
+            continue
+        candidate = (target_dir / rel_str).resolve()
         try:
-            headers = {"User-Agent": USER_AGENT}
-            req = urllib.request.Request(self.url, headers=headers)
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                total = int(resp.headers.get("Content-Length", 0))
-                downloaded = 0
-                block_size = 65536
-                with open(target, "wb") as f:
-                    while True:
-                        if self._cancelled:
-                            target.unlink(missing_ok=True)
-                            self.failed.emit("Download cancelled")
-                            return
-                        chunk = resp.read(block_size)
-                        if not chunk:
-                            break
-                        f.write(chunk)
-                        downloaded += len(chunk)
-                        frac = (downloaded / total) if total > 0 else 0.5
-                        self.progress.emit(frac, downloaded, total)
-            self.finished.emit(str(target))
-        except Exception as e:
-            target.unlink(missing_ok=True)
-            self.failed.emit(str(e))
+            candidate.relative_to(internal_root)
+        except ValueError:
+            continue
+        if candidate.is_file():
+            stale_paths.append(candidate)
+    return stale_paths
 
 
 class UpdateDialog(Panel):
@@ -622,40 +911,76 @@ class UpdateDialog(Panel):
 
     def _apply_update_and_exit(self, downloaded_path: str):
         dl_p = Path(downloaded_path)
+        staging_dir: Optional[Path] = None
+        stale_list_path: Optional[Path] = None
         try:
+            _verify_download_sha256(dl_p, self.info.get("sha256sums_url"), self.info.get("asset_name"))
+
             if dl_p.suffix.lower() == ".zip":
-                # Smart Delta Update: extract to staging folder and apply
+                # Smart Delta Update: bounded extract to staging folder and apply
                 staging_dir = Path(tempfile.gettempdir()) / f"vitarg_staged_{int(time.time())}"
                 staging_dir.mkdir(parents=True, exist_ok=True)
-                with zipfile.ZipFile(dl_p, "r") as zf:
-                    zf.extractall(staging_dir)
+                _safe_extract_delta_zip(dl_p, staging_dir)
 
                 target_dir = _install_root()
                 target_exe = target_dir / "Vitarg.exe"
                 bat_path = Path(tempfile.gettempdir()) / "vitarg_apply_delta.bat"
 
-                # Batch script to overwrite changed files, clean staging + zip, and restart
+                stale_paths: list[Path] = []
+                try:
+                    stale_paths = _fetch_stale_internal_files(target_dir, self.info.get("manifest_url"))
+                except Exception:
+                    stale_paths = []
+
+                stale_block = ""
+                stale_env = ""
+                if stale_paths:
+                    stale_list_path = Path(tempfile.gettempdir()) / f"vitarg_stale_{os.getpid()}.txt"
+                    stale_list_path.write_text("\r\n".join(str(p) for p in stale_paths) + "\r\n", encoding="utf-8")
+                    stale_env = f'set "STALE={stale_list_path}"\r\n'
+                    stale_block = (
+                        ":: Prune stale _internal files from previous version\r\n"
+                        'if exist "%STALE%" (\r\n'
+                        '    for /f "usebackq delims=" %%F in ("%STALE%") do del /F /Q "%%F" >nul 2>&1\r\n'
+                        '    del /F /Q "%STALE%" >nul 2>&1\r\n'
+                        ")\r\n\r\n"
+                    )
+
+                pid = os.getpid()
                 bat_content = (
                     "@echo off\r\n"
+                    "chcp 65001 >nul\r\n"
                     "setlocal\r\n"
                     f'set "STAGING={staging_dir}"\r\n'
                     f'set "TARGET={target_dir}"\r\n'
                     f'set "EXE={target_exe}"\r\n'
                     f'set "ZIP={dl_p}"\r\n'
+                    f'set "PID={pid}"\r\n'
+                    f"{stale_env}"
+                    "set /a TRIES=0\r\n"
                     "\r\n"
-                    ":: Wait 2 seconds for Vitarg process to terminate cleanly\r\n"
-                    "timeout /t 2 /nobreak >nul\r\n"
+                    ":: Poll for Vitarg process exit (up to 30s)\r\n"
+                    ":waitloop\r\n"
+                    'tasklist /FI "PID eq %PID%" /NH 2>nul | findstr /R "[ ]%PID%[ ]" >nul\r\n'
+                    "if not errorlevel 1 (\r\n"
+                    "    set /a TRIES+=1\r\n"
+                    "    if %TRIES% LSS 30 (\r\n"
+                    "        timeout /t 1 /nobreak >nul\r\n"
+                    "        goto waitloop\r\n"
+                    "    )\r\n"
+                    ")\r\n"
                     "\r\n"
-                    ":: Robocopy new files into target directory\r\n"
-                    'robocopy "%STAGING%" "%TARGET%" /E /NP /NFL /NDL /NJH /NJS >nul\r\n'
+                    ":: Robocopy new files into target directory with bounded retries\r\n"
+                    'robocopy "%STAGING%" "%TARGET%" /E /R:5 /W:1 /NP /NFL /NDL /NJH /NJS >nul\r\n'
                     "\r\n"
+                    f"{stale_block}"
                     ":: Clean up staging folder and temporary zip\r\n"
                     'rmdir /S /Q "%STAGING%" >nul 2>&1\r\n'
                     'del /F /Q "%ZIP%" >nul 2>&1\r\n'
                     "\r\n"
-                    ":: Restart updated Vitarg\r\n"
+                    ":: Restart updated Vitarg and self-delete batch script\r\n"
                     'start "" "%EXE%"\r\n'
-                    "exit\r\n"
+                    '(goto) 2>nul & del "%~f0"\r\n'
                 )
                 bat_path.write_text(bat_content, encoding="utf-8")
                 subprocess.Popen(["cmd.exe", "/c", str(bat_path)], creationflags=subprocess.DETACHED_PROCESS)
@@ -666,8 +991,13 @@ class UpdateDialog(Panel):
                     creationflags=subprocess.DETACHED_PROCESS
                 )
         except Exception as e:
+            if staging_dir is not None:
+                shutil.rmtree(staging_dir, ignore_errors=True)
+            if stale_list_path is not None:
+                stale_list_path.unlink(missing_ok=True)
             self.status.setText(f"Could not apply update: {e}")
             self.btn_update.setEnabled(True)
+            self.btn_later.setText("Close")
             return
 
         # Clean quit current Vitarg app immediately

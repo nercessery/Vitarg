@@ -10,10 +10,10 @@ Behavior:
 import math, os, shutil, subprocess, sys, time
 from pathlib import Path
 
-from PySide6.QtCore import (Qt, QPoint, QPointF, QRectF, QSize, Signal, Property,
+from PySide6.QtCore import (Qt, QPoint, QPointF, QRect, QRectF, QSize, Signal, Property,
                             QPropertyAnimation, QEasingCurve, QTimer, QEvent)
 from PySide6.QtGui import (QColor, QFont, QPainter, QPainterPath, QPainterPathStroker, QPen, QBrush,
-                           QLinearGradient, QRadialGradient, QGuiApplication, QCursor)
+                           QLinearGradient, QRadialGradient, QGuiApplication, QCursor, QPixmap, QTransform)
 from PySide6.QtWidgets import QWidget, QApplication
 
 from . import engine, tools, geometry as geo, keys
@@ -33,6 +33,37 @@ ROUND = 13.0                       # petal corner rounding
 
 DEFAULT_CONV_FALLBACK = ["mp4", "mp3", "jpg", "png", "webp", "pdf", "wav", "docx", "zip"]
 WHEEL_MODES = ("conv", "tools", "recipes")
+
+_PETAL_TEMPLATE_CACHE: dict[int, QPainterPath] = {}
+
+
+def _petal_template(n: int) -> QPainterPath:
+    cached = _PETAL_TEMPLATE_CACHE.get(n)
+    if cached is not None:
+        return cached
+    c = QPointF(SIZE / 2, SIZE / 2)
+    half = 180.0 / n
+    r0, r1 = R_IN + ROUND, R_OUT - ROUND
+    pad_in = math.degrees((GAP_PX / 2 + ROUND) / (R_IN + ROUND))
+    pad_out = math.degrees((GAP_PX / 2 + ROUND) / (R_OUT - ROUND))
+    a0o, a1o = -half + pad_out, half - pad_out
+    a0i, a1i = -half + pad_in, half - pad_in
+    qt = lambda a: 90.0 - a
+    outer = QRectF(c.x() - r1, c.y() - r1, 2 * r1, 2 * r1)
+    inner = QRectF(c.x() - r0, c.y() - r0, 2 * r0, 2 * r0)
+    path = QPainterPath()
+    path.arcMoveTo(outer, qt(a0o))
+    path.arcTo(outer, qt(a0o), -(a1o - a0o))
+    path.arcTo(inner, qt(a1i), (a1i - a0i))
+    path.closeSubpath()
+    st = QPainterPathStroker()
+    st.setWidth(2 * ROUND)
+    st.setJoinStyle(Qt.RoundJoin)
+    base_path = st.createStroke(path).united(path)
+    if len(_PETAL_TEMPLATE_CACHE) >= 32:
+        _PETAL_TEMPLATE_CACHE.clear()
+    _PETAL_TEMPLATE_CACHE[n] = base_path
+    return base_path
 
 
 class Wheel(QWidget):
@@ -64,6 +95,11 @@ class Wheel(QWidget):
         self.pop.setDuration(190)
         self.pop.setEasingCurve(QEasingCurve.OutBack)
         self._sound = app_dir() / "assets" / "HighlightSound.wav"
+        self._sound_bytes: bytes | None = None
+        self._sound_loaded = False
+        self._static_pm: QPixmap | None = None
+        self._static_pm_key = None
+        self._drag_cache: tuple[tuple[str, ...], list[str]] | None = None
         self._linux_player = None
         self._sound_procs: list[subprocess.Popen] = []
         self._filter_installed = False
@@ -98,7 +134,11 @@ class Wheel(QWidget):
         self._interactive_timer.setInterval(30)
         self._interactive_timer.timeout.connect(self._poll_interactive)
 
-        theme.bus.changed.connect(self.update)          # appearance edits show up instantly
+        theme.bus.changed.connect(self._on_theme_changed)          # appearance edits show up instantly
+
+    def _on_theme_changed(self):
+        self._static_pm_key = None
+        self.update()
 
     def sizeHint(self):
         return QSize(SIZE, SIZE)
@@ -141,7 +181,9 @@ class Wheel(QWidget):
         n = len(self.items)
         self._shape_cache = []
         self._layout_cache = []
-        c = QPointF(SIZE / 2, SIZE / 2)
+        self._static_pm_key = None
+        cx = cy = SIZE / 2
+        c = QPointF(cx, cy)
         mid_r = (R_IN + R_OUT) / 2
 
         if n > 8:
@@ -151,10 +193,21 @@ class Wheel(QWidget):
             self._font_tool.setPointSizeF(8.5)
             self._font_tool.setLetterSpacing(QFont.AbsoluteSpacing, 0.8)
 
+        if n > 0:
+            base_path = _petal_template(n)
+            step = 360.0 / n
+        else:
+            base_path = None
+            step = 0.0
+
         for i in range(n):
-            self._shape_cache.append(self._petal_path(c, i, n))
+            if i == 0:
+                petal = base_path
+            else:
+                petal = QTransform().translate(cx, cy).rotate(i * step).translate(-cx, -cy).map(base_path)
+            self._shape_cache.append(petal)
             ox, oy = geo.label_pos(i, n, mid_r + (4 if self.kind == "conv" else 0))
-            lx, ly = c.x() + ox, c.y() + oy
+            lx, ly = cx + ox, cy + oy
             hot_pos = c + QPointF(*geo.label_pos(i, n, mid_r))
             self._layout_cache.append({
                 "lx": lx,
@@ -162,28 +215,15 @@ class Wheel(QWidget):
                 "hot_pos": hot_pos,
                 "rect_conv": QRectF(lx - 60, ly - 14, 120, 28),
                 "rect_tool": QRectF(lx - 58, ly + 8, 116, 18),
+                "rect_bound": petal.boundingRect().adjusted(-4, -4, 4, 4).toAlignedRect(),
             })
 
     def _petal_path(self, c: QPointF, i: int, n: int) -> QPainterPath:
-        mid = geo.petal_center(i, n)
-        half = 180.0 / n
-        r0, r1 = R_IN + ROUND, R_OUT - ROUND
-        pad_in = math.degrees((GAP_PX / 2 + ROUND) / (R_IN + ROUND))
-        pad_out = math.degrees((GAP_PX / 2 + ROUND) / (R_OUT - ROUND))
-        a0o, a1o = mid - half + pad_out, mid + half - pad_out       # outer arc (clockwise from top)
-        a0i, a1i = mid - half + pad_in, mid + half - pad_in
-        qt = lambda a: 90.0 - a                                       # to Qt's CCW-from-3-o'clock
-        outer = QRectF(c.x() - r1, c.y() - r1, 2 * r1, 2 * r1)
-        inner = QRectF(c.x() - r0, c.y() - r0, 2 * r0, 2 * r0)
-        path = QPainterPath()
-        path.arcMoveTo(outer, qt(a0o))
-        path.arcTo(outer, qt(a0o), -(a1o - a0o))
-        path.arcTo(inner, qt(a1i), (a1i - a0i))
-        path.closeSubpath()
-        st = QPainterPathStroker()
-        st.setWidth(2 * ROUND)
-        st.setJoinStyle(Qt.RoundJoin)
-        return st.createStroke(path).united(path)
+        base_path = _petal_template(n)
+        if i == 0:
+            return base_path
+        cx, cy = c.x(), c.y()
+        return QTransform().translate(cx, cy).rotate(i * 360.0 / n).translate(-cx, -cy).map(base_path)
 
     def center_text(self) -> str:
         if 0 <= self.hover < len(self.items):
@@ -207,11 +247,28 @@ class Wheel(QWidget):
         return {"conv": "↻ TOOLS", "tools": "↻ RECIPES", "recipes": "↻ CONVERT"}.get(self.kind, "↻ TOOLS")
 
     # painting --------------------------------------------------------
-    def paintEvent(self, e):
-        p = QPainter(self)
+    def _draw_petal_content(self, p: QPainter, i: int, layout: dict):
+        lx, ly = layout["lx"], layout["ly"]
+        col = QColor(theme.TEXT)
+        if self.kind in ("tools", "recipes"):
+            draw_icon(p, self.items[i][2], lx, ly - 13, 28, col)
+            p.setFont(self._font_tool); p.setPen(col)
+            p.drawText(layout["rect_tool"], Qt.AlignCenter | Qt.TextDontClip, self.items[i][1])
+        else:
+            p.setFont(self._font_label); p.setPen(col)
+            p.drawText(layout["rect_conv"], Qt.AlignCenter, self.items[i][1])
+
+    def _ensure_static_pm(self) -> QPixmap:
+        dpr = self.devicePixelRatioF() or 1.0
+        key = (self.kind, tuple(self.items), theme._THEME_REV, dpr)
+        if self._static_pm is not None and self._static_pm_key == key:
+            return self._static_pm
+        pm = QPixmap(max(1, int(round(SIZE * dpr))), max(1, int(round(SIZE * dpr))))
+        pm.setDevicePixelRatio(dpr)
+        pm.fill(Qt.transparent)
+        p = QPainter(pm)
         p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing | QPainter.SmoothPixmapTransform)
         c = QPointF(SIZE / 2, SIZE / 2)
-        p.translate(c); p.scale(self._scale, self._scale); p.translate(-c)
         # near-invisible base disc keeps the gaps hit-testable (layered windows ignore alpha 0)
         p.setPen(Qt.NoPen); p.setBrush(QColor(255, 255, 255, 6)); p.drawEllipse(c, R_RING, R_RING)
         # outer glass ring
@@ -220,28 +277,35 @@ class Wheel(QWidget):
         p.setBrush(g); p.drawEllipse(c, R_RING, R_RING)
         p.setBrush(tint(45, 104)); p.drawEllipse(c, R_OUT + 8, R_OUT + 8)
         p.setPen(QPen(QColor(255, 255, 255, 210), 1.6)); p.setBrush(Qt.NoBrush); p.drawEllipse(c, R_RING - 1, R_RING - 1)
+        lg = QLinearGradient(0, c.y() - R_OUT, 0, c.y() + R_OUT)
+        lg.setColorAt(0, tint(235, 104)); lg.setColorAt(1, tint(235, 94))
+        petal_pen = QPen(QColor(255, 255, 255, 170), 1.0)
         for i, path in enumerate(self._shape_cache):
-            hot = i == self.hover
-            layout = self._layout_cache[i]
-            if hot:
-                rg = QRadialGradient(layout["hot_pos"], 130)
-                hl = QColor(theme.HIGHLIGHT)
-                rg.setColorAt(0.0, hl); rg.setColorAt(0.6, hl.darker(102)); rg.setColorAt(1.0, hl.darker(106))
-                p.setPen(QPen(QColor(255, 255, 255, 255), 2.0)); p.setBrush(rg)
-            else:
-                lg = QLinearGradient(0, c.y() - R_OUT, 0, c.y() + R_OUT)
-                lg.setColorAt(0, tint(235, 104)); lg.setColorAt(1, tint(235, 94))
-                p.setPen(QPen(QColor(255, 255, 255, 170), 1.0)); p.setBrush(lg)
+            p.setPen(petal_pen); p.setBrush(lg)
             p.drawPath(path)
-            lx, ly = layout["lx"], layout["ly"]
-            col = QColor(theme.TEXT)
-            if self.kind in ("tools", "recipes"):
-                draw_icon(p, self.items[i][2], lx, ly - 13, 28, col)
-                p.setFont(self._font_tool); p.setPen(col)
-                p.drawText(layout["rect_tool"], Qt.AlignCenter | Qt.TextDontClip, self.items[i][1])
-            else:
-                p.setFont(self._font_label); p.setPen(col)
-                p.drawText(layout["rect_conv"], Qt.AlignCenter, self.items[i][1])
+            self._draw_petal_content(p, i, self._layout_cache[i])
+        p.end()
+        self._static_pm = pm
+        self._static_pm_key = key
+        return pm
+
+    def paintEvent(self, e):
+        pm = self._ensure_static_pm()
+        p = QPainter(self)
+        p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing | QPainter.SmoothPixmapTransform)
+        c = QPointF(SIZE / 2, SIZE / 2)
+        if self._scale != 1.0:
+            p.translate(c); p.scale(self._scale, self._scale); p.translate(-c)
+        p.drawPixmap(0, 0, pm)
+
+        if 0 <= self.hover < len(self._shape_cache):
+            layout = self._layout_cache[self.hover]
+            rg = QRadialGradient(layout["hot_pos"], 130)
+            hl = QColor(theme.HIGHLIGHT)
+            rg.setColorAt(0.0, hl); rg.setColorAt(0.6, hl.darker(102)); rg.setColorAt(1.0, hl.darker(106))
+            p.setPen(QPen(QColor(255, 255, 255, 255), 2.0)); p.setBrush(rg)
+            p.drawPath(self._shape_cache[self.hover])
+            self._draw_petal_content(p, self.hover, layout)
 
         # centre ring + disc + interactive toggle capsule
         cg = QRadialGradient(c, R_CORE + 12)
@@ -376,6 +440,7 @@ class Wheel(QWidget):
         self.hide()
         self.hover = -1
         self.hover_center = False
+        self._drag_cache = None
         self.setCursor(Qt.ArrowCursor)
         if sys.platform == "win32":
             try:
@@ -453,6 +518,18 @@ class Wheel(QWidget):
         dx, dy = (pos.x() - c) / s, (pos.y() - c) / s
         return math.hypot(dx, dy) > R_RING
 
+    def _update_hover_regions(self, old_hover: int, new_hover: int, include_center: bool = True):
+        if abs(self._scale - 1.0) > 1e-4:
+            self.update()
+            return
+        if include_center:
+            cr = int(R_CORE + 12)
+            half = SIZE // 2
+            self.update(QRect(half - cr, half - cr, 2 * cr, 2 * cr))
+        for idx in (old_hover, new_hover):
+            if 0 <= idx < len(self._layout_cache):
+                self.update(self._layout_cache[idx]["rect_bound"])
+
     def mouseMoveEvent(self, e):
         if not self.isVisible() or (self.windowOpacity() <= 0.05 and self.fade.state() != QPropertyAnimation.Running):
             return
@@ -461,13 +538,14 @@ class Wheel(QWidget):
         if in_center != self.hover_center:
             self.hover_center = in_center
             self.setCursor(Qt.PointingHandCursor if in_center else Qt.ArrowCursor)
-            self.update()
+            self._update_hover_regions(-1, -1, include_center=True)
         self._set_hover(hit_i)
 
     def leaveEvent(self, e):
         if self.hover_center:
             self.hover_center = False
             self.setCursor(Qt.ArrowCursor)
+            self._update_hover_regions(-1, -1, include_center=True)
         self._set_hover(-1)
 
     def mousePressEvent(self, e):
@@ -510,6 +588,7 @@ class Wheel(QWidget):
         self._uninstall_filter()
         self.hover = -1
         self.hover_center = False
+        self._drag_cache = None
         if sys.platform == "win32":
             try:
                 import winsound
@@ -528,6 +607,22 @@ class Wheel(QWidget):
             return []
         return [u.toLocalFile() for u in md.urls() if u.isLocalFile() and os.path.exists(u.toLocalFile())]
 
+    def _extract_paths(self, event, defer_exists_threshold: int = 32) -> tuple[tuple[str, ...], list[str]]:
+        md = event.mimeData()
+        if not md.hasUrls():
+            return (), []
+        urls = md.urls()
+        url_strs = tuple(u.toString() for u in urls)
+        if self._drag_cache is not None and self._drag_cache[0] == url_strs:
+            return self._drag_cache
+        local_paths = [u.toLocalFile() for u in urls if u.isLocalFile()]
+        if len(urls) > defer_exists_threshold:
+            paths = [p for p in local_paths if p]
+        else:
+            paths = [p for p in local_paths if p and os.path.exists(p)]
+        self._drag_cache = (url_strs, paths)
+        return self._drag_cache
+
     def _hit(self, pos) -> int:
         if not self.items:
             return -1
@@ -541,12 +636,23 @@ class Wheel(QWidget):
     def _play_highlight_sound(self):
         if not self.settings.sound:
             return
-        if sys.platform == "win32" and self._sound.exists():
-            try:
-                import winsound
-                winsound.PlaySound(str(self._sound), winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
-            except Exception:
-                pass
+        if sys.platform == "win32":
+            if not self._sound_loaded:
+                self._sound_loaded = True
+                try:
+                    if self._sound.exists():
+                        self._sound_bytes = self._sound.read_bytes()
+                except Exception:
+                    self._sound_bytes = None
+            if self._sound_bytes:
+                try:
+                    import winsound
+                    winsound.PlaySound(
+                        self._sound_bytes,
+                        winsound.SND_MEMORY | winsound.SND_ASYNC | winsound.SND_NODEFAULT,
+                    )
+                except Exception:
+                    pass
         elif sys.platform != "win32" and self._sound.exists() and self._linux_player:
             self._reap_sound_procs(terminate=False)
             try:
@@ -565,13 +671,14 @@ class Wheel(QWidget):
             self.hover = -1
             return
         if i != self.hover:
+            old = self.hover
             self.hover = i
             if i >= 0:
                 self._play_highlight_sound()
-            self.update()
+            self._update_hover_regions(old, i, include_center=True)
 
     def dragEnterEvent(self, e):
-        paths = self._paths(e)
+        _, paths = self._extract_paths(e)
         if not paths:
             e.ignore(); return
         if paths != self.paths:                      # selection unknown/changed: rebuild petals from the real drag data
@@ -584,21 +691,29 @@ class Wheel(QWidget):
         in_center = (hit_i < 0) and self._is_center_pos(e.position())
         if in_center != self.hover_center:
             self.hover_center = in_center
-            self.update()
+            self._update_hover_regions(-1, -1, include_center=True)
         self._set_hover(hit_i)
         e.setDropAction(Qt.CopyAction)
         e.accept()
 
     def dragLeaveEvent(self, e):
-        self.hover_center = False
+        self._drag_cache = None
+        if self.hover_center:
+            self.hover_center = False
+            self._update_hover_regions(-1, -1, include_center=True)
         self._set_hover(-1)
 
     def dropEvent(self, e):
-        paths = self._paths(e) or list(self.paths)
-        if paths and paths != self.paths:
-            self.set_content(self.kind, paths)
+        _, paths = self._extract_paths(e)
+        paths = paths or list(self.paths)
+        self._drag_cache = None
         i = self._hit(e.position())
         in_center = (i < 0) and self._is_center_pos(e.position())
+        if not (0 <= i < len(self.items) and paths == self.paths):
+            if paths and paths != self.paths:
+                self.set_content(self.kind, paths)
+                i = self._hit(e.position())
+                in_center = (i < 0) and self._is_center_pos(e.position())
         e.setDropAction(Qt.CopyAction)
         e.accept()
         self.hover = -1

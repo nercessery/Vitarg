@@ -17,12 +17,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: 'pip'
 
       - name: Cache External Tools (FFmpeg, Pandoc)
         uses: actions/cache@v4
         with:
           path: tools
-          key: vitarg-tools-${{ runner.os }}-v1
+          key: vitarg-tools-${{ runner.os }}-v2
 
       - name: Install Inno Setup
         run: choco install innosetup -y --no-progress
@@ -33,7 +34,7 @@ jobs:
 
       - name: Upload Setup Artifact
         uses: actions/upload-artifact@v4
-        if: always()
+        if: success()
         with:
           name: Vitarg-Setup
           path: |

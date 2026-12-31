@@ -8,7 +8,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QGroupBox, QHB
 
 from . import keys, settings as S, theme, __version__
 from .theme import Panel
-from .updater import check_github_update, UpdateDialog, UpdateCheckThread
+from .updater import UpdateDialog, UpdateCheckThread
 
 
 _QT_KEY_TO_VK: dict[int, int] = {
@@ -266,8 +266,13 @@ class SettingsDialog(Panel):
         for key, b in self.color_btns.items():
             c = QColor(getattr(s, key))
             fg = "#000" if c.lightnessF() > 0.5 else "#fff"
-            b.setText(c.name().upper())
-            b.setStyleSheet(f"QPushButton{{background:{c.name()};color:{fg};border:1px solid rgba(0,0,0,60);border-radius:8px;}}")
+            cname = c.name().upper()
+            if b.text() != cname:
+                b.setText(cname)
+            s_key = (c.name(), fg)
+            if getattr(b, "_applied_color_key", None) != s_key:
+                b._applied_color_key = s_key
+                b.setStyleSheet(f"QPushButton{{background:{c.name()};color:{fg};border:1px solid rgba(0,0,0,60);border-radius:8px;}}")
         for i, (tag, name, sv, ld) in enumerate(self.slot_rows):
             filled = bool(s.appearance_slots[i])
             ld.setEnabled(filled)
@@ -512,7 +517,7 @@ class SettingsDialog(Panel):
         self.btn_update.setEnabled(False)
         self.lbl_update_status.setText("Checking GitHub for updates...")
         self.lbl_update_status.setStyleSheet("color: #7C3AED;")
-        self._check_thread = UpdateCheckThread(__version__, self)
+        self._check_thread = UpdateCheckThread(__version__, self, interactive=True)
         self._check_thread.finished_check.connect(self._on_update_result)
         self._check_thread.finished.connect(self._check_thread.deleteLater)
         self._check_thread.start()

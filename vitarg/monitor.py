@@ -4,7 +4,7 @@ Once the wheel is shown, releasing the trigger key (e.g. Shift or Alt+Shift) or 
 does NOT close the wheel — it stays open until the user clicks outside the wheel, presses Esc, or selects a petal."""
 import os, shutil, subprocess, sys, threading, time
 
-from PySide6.QtCore import QObject, QTimer, Signal
+from PySide6.QtCore import QObject, QTimer, Qt, Signal
 from PySide6.QtGui import QCursor
 
 from . import engine, keys
@@ -17,13 +17,22 @@ LINUX_FILE_MANAGERS = {
     "spacefm", "xfdesktop", "plasmashell", "desktop_window", "ding",
 }
 DRAG_THRESHOLD_PX = 8
+IDLE_INTERVAL_MS = 33
+BACKOFF_INTERVAL_MS = 120
+DRAG_INTERVAL_MS = 16
 
 _user32 = None
 _xprop_bin = None
 if sys.platform == "win32":
     import ctypes
+    from ctypes import wintypes
     _user32 = ctypes.windll.user32
-    _buf = ctypes.create_unicode_buffer(256)
+    _user32.GetForegroundWindow.argtypes = []
+    _user32.GetForegroundWindow.restype = wintypes.HWND
+    _user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    _user32.GetClassNameW.restype = ctypes.c_int
+    _user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+    _user32.FindWindowW.restype = wintypes.HWND
 elif sys.platform.startswith("linux"):
     _xprop_bin = shutil.which("xprop")
 
@@ -31,8 +40,11 @@ elif sys.platform.startswith("linux"):
 def _fg_info() -> tuple[int, str]:
     if _user32:
         hwnd = _user32.GetForegroundWindow()
-        _user32.GetClassNameW(hwnd, _buf, 256)
-        return hwnd, _buf.value
+        if not hwnd:
+            return 0, ""
+        buf = ctypes.create_unicode_buffer(256)
+        _user32.GetClassNameW(hwnd, buf, 256)
+        return int(hwnd), buf.value
     if sys.platform.startswith("linux") and _xprop_bin and os.environ.get("DISPLAY"):
         try:
             env = engine.clean_subprocess_env()
@@ -69,6 +81,36 @@ def _drag_image_present() -> bool:
     return bool(_user32.FindWindowW("SysDragImage", None))
 
 
+def _query_shell_selection(shell, hwnd: int, cls: str, pythoncom, win32com) -> list[str]:
+    doc = None
+    if cls in ("Progman", "WorkerW"):
+        try:
+            v = win32com.client.VARIANT
+            sw = shell.Windows().FindWindowSW(v(pythoncom.VT_VARIANT, 0), v(pythoncom.VT_VARIANT, ""), 8, 0, 1)
+            doc = sw.Document
+        except Exception:
+            doc = None
+    else:
+        for w in shell.Windows():
+            try:
+                if int(w.HWND) == int(hwnd):
+                    doc = w.Document
+                    break
+            except Exception:
+                continue
+    if doc is None:
+        return []
+    out = []
+    for item in doc.SelectedItems():
+        try:
+            p = getattr(item, "Path", "")
+            if p and os.path.isfile(p):
+                out.append(p)
+        except Exception:
+            continue
+    return out
+
+
 def explorer_selection(hwnd: int, cls: str) -> list[str]:
     """Selected file paths of the Explorer window / desktop (best effort; [] if unavailable)."""
     if sys.platform != "win32":
@@ -80,33 +122,7 @@ def explorer_selection(hwnd: int, cls: str) -> list[str]:
     pythoncom.CoInitialize()
     try:
         shell = win32com.client.Dispatch("Shell.Application")
-        doc = None
-        if cls in ("Progman", "WorkerW"):
-            try:
-                v = win32com.client.VARIANT
-                sw = shell.Windows().FindWindowSW(v(pythoncom.VT_VARIANT, 0), v(pythoncom.VT_VARIANT, ""), 8, 0, 1)
-                doc = sw.Document
-            except Exception:
-                doc = None
-        else:
-            for w in shell.Windows():
-                try:
-                    if int(w.HWND) == int(hwnd):
-                        doc = w.Document
-                        break
-                except Exception:
-                    continue
-        if doc is None:
-            return []
-        out = []
-        for item in doc.SelectedItems():
-            try:
-                p = getattr(item, "Path", "")
-                if p and os.path.isfile(p):
-                    out.append(p)
-            except Exception:
-                continue
-        return out
+        return _query_shell_selection(shell, hwnd, cls, pythoncom, win32com)
     except Exception:
         return []
     finally:
@@ -121,20 +137,57 @@ class DragMonitor(QObject):
     def __init__(self, settings, wheel=None):
         super().__init__()
         self._lock = threading.Lock()
+        self._com_cv = threading.Condition()
+        self._com_pending: tuple[int, str, int] | None = None
+        self._com_stop = False
+        self._com_thread: threading.Thread | None = None
         self.s = settings
         self.wheel = wheel
+        self.token = 0
+        self._trig_sig = None
+        self._conv_set: set[str] = set()
+        self._tools_set: set[str] = set()
+        self._universe: set[str] = set()
         self.timer = QTimer(self)
-        self.timer.setInterval(33)                 # 30 FPS when idle, ramps up to 60 FPS during drags
+        self.timer.setInterval(IDLE_INTERVAL_MS)   # 30 FPS in Explorer, 120ms CoarseTimer outside Explorer, 60 FPS during drags
         self.timer.timeout.connect(self._tick)
         self._reset()
-        self.last_pressed: set = set()          # exposed for the settings 'test' panel
+
+    def _set_timer_mode(self, interval_ms: int, timer_type=Qt.PreciseTimer):
+        if self.timer.timerType() != timer_type:
+            self.timer.setTimerType(timer_type)
+        if self.timer.interval() != interval_ms:
+            self.timer.setInterval(interval_ms)
+
+    def _trigger_cache(self):
+        sig = (tuple(self.s.conv_trigger), tuple(self.s.tools_trigger))
+        if sig != self._trig_sig:
+            self._conv_set = set(normalize(sig[0]))
+            self._tools_set = set(normalize(sig[1]))
+            self._universe = keys.universe_for(sig[0], sig[1])
+            self._trig_sig = sig
+        return self._conv_set, self._tools_set, self._universe
 
     def start(self):
+        if not self.s.enabled:
+            self.stop()
+            return
         if sys.platform == "win32" or (sys.platform.startswith("linux") and os.environ.get("DISPLAY")):
             self.timer.start()
 
     def stop(self):
         self.timer.stop()
+        with self._com_cv:
+            self._com_pending = None
+            self._com_stop = True
+            self._com_cv.notify_all()
+
+    def sync_enabled(self):
+        if self.s.enabled:
+            self.start()
+        else:
+            self.stop()
+            self._reset()
 
     def _reset(self):
         with self._lock:
@@ -146,33 +199,83 @@ class DragMonitor(QObject):
             self._btn_was_down = False
             self.sel: list[str] = []
             self.suppressed = False
-            self.token = 0
+            self.token += 1                          # monotonically increasing; never reset to 0
 
-    def _query(self, hwnd, cls, token):
+    def _enqueue_query(self, hwnd: int, cls: str, token: int):
         if sys.platform != "win32":
             return
-        for delay in (0.0, 0.04, 0.08):
-            if delay > 0:
-                time.sleep(delay)
-            with self._lock:
-                if token != self.token:
-                    return
-            paths = explorer_selection(hwnd, cls)
-            if paths:
-                emit_args = None
-                with self._lock:
-                    if token == self.token:
-                        self.sel = list(paths)
-                        if self.shown:
-                            lx, ly = self._last_pos
-                            emit_args = (self.shown, list(paths), lx, ly)
-                if emit_args is not None:
-                    self.trigger.emit(*emit_args)
-                return
+        with self._com_cv:
+            self._com_pending = (hwnd, cls, token)
+            if self._com_thread is None or not self._com_thread.is_alive():
+                self._com_stop = False
+                self._com_thread = threading.Thread(target=self._com_worker, daemon=True)
+                self._com_thread.start()
+            self._com_cv.notify()
+
+    def _com_worker(self):
+        if sys.platform != "win32":
+            return
+        try:
+            import pythoncom, win32com.client
+        except ImportError:
+            return
+        pythoncom.CoInitialize()
+        shell = None
+        try:
+            while True:
+                with self._com_cv:
+                    while self._com_pending is None and not self._com_stop:
+                        self._com_cv.wait()
+                    if self._com_stop:
+                        break
+                    hwnd, cls, token = self._com_pending
+                    self._com_pending = None
+
+                for delay in (0.0, 0.04, 0.08):
+                    if delay > 0:
+                        with self._com_cv:
+                            if self._com_pending is not None or self._com_stop:
+                                break
+                            self._com_cv.wait(timeout=delay)
+                            if self._com_pending is not None or self._com_stop:
+                                break
+                        if not keys.primary_button_down():
+                            break
+                    with self._lock:
+                        if token != self.token:
+                            break
+                    try:
+                        if shell is None:
+                            shell = win32com.client.Dispatch("Shell.Application")
+                        paths = _query_shell_selection(shell, hwnd, cls, pythoncom, win32com)
+                    except Exception:
+                        shell = None
+                        try:
+                            shell = win32com.client.Dispatch("Shell.Application")
+                            paths = _query_shell_selection(shell, hwnd, cls, pythoncom, win32com)
+                        except Exception:
+                            shell = None
+                            paths = []
+                    if paths:
+                        emit_args = None
+                        with self._lock:
+                            if token == self.token:
+                                self.sel = list(paths)
+                                if self.shown:
+                                    lx, ly = self._last_pos
+                                    emit_args = (self.shown, list(paths), lx, ly)
+                        if emit_args is not None:
+                            self.trigger.emit(*emit_args)
+                        break
+        finally:
+            shell = None
+            pythoncom.CoUninitialize()
 
     def _tick(self):
         s = self.s
         if not s.enabled:
+            self.stop()
+            self._reset()
             return
 
         down = keys.primary_button_down()
@@ -194,8 +297,14 @@ class DragMonitor(QObject):
             return
 
         if not down:
-            if self.timer.interval() != 33:
-                self.timer.setInterval(33)
+            if sys.platform == "win32":
+                _, fg_cls = _fg_info()
+                if fg_cls in EXPLORER_CLASSES:
+                    self._set_timer_mode(IDLE_INTERVAL_MS, Qt.PreciseTimer)
+                else:
+                    self._set_timer_mode(BACKOFF_INTERVAL_MS, Qt.CoarseTimer)
+            else:
+                self._set_timer_mode(IDLE_INTERVAL_MS, Qt.PreciseTimer)
             if self.armed or self.shown or self.suppressed or self._btn_was_down:
                 if self.shown:
                     # Mouse button released: latch the wheel open rather than closing it!
@@ -221,21 +330,19 @@ class DragMonitor(QObject):
                 self.token += 1
                 curr_token = self.token
             if self.armed:
-                if self.timer.interval() != 16:
-                    self.timer.setInterval(16)
+                self._set_timer_mode(DRAG_INTERVAL_MS, Qt.PreciseTimer)
                 if sys.platform == "win32":
-                    threading.Thread(target=self._query, args=(hwnd, cls, curr_token), daemon=True).start()
+                    self._enqueue_query(hwnd, cls, curr_token)
             return
 
         if not self.armed and self.shown is None:
             return
 
-        if self.timer.interval() != 16:
-            self.timer.setInterval(16)
+        self._set_timer_mode(DRAG_INTERVAL_MS, Qt.PreciseTimer)
 
-        uni = keys.universe_for(s.conv_trigger, s.tools_trigger)
+        conv_set, tools_set, uni = self._trigger_cache()
         pressed = keys.pressed_set(uni)
-        kind = "conv" if keys.matches(pressed, s.conv_trigger) else "tools" if keys.matches(pressed, s.tools_trigger) else None
+        kind = "conv" if (conv_set and pressed == conv_set) else "tools" if (tools_set and pressed == tools_set) else None
 
         if kind is not None:
             self.pending_kind = kind

@@ -282,6 +282,31 @@ def fetch_linux_tools(tools_dir: Path, tmp_dir: Path) -> None:
         log(f"Verified Linux ELF tool: {p} ({p.stat().st_size // (1024*1024)} MB)")
 
 
+def is_valid_windows_pe(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    try:
+        if path.stat().st_size <= 1_000_000:
+            return False
+        with open(path, "rb") as f:
+            return f.read(2) == b"MZ"
+    except OSError:
+        return False
+
+
+def _stream_zip_member(zf: zipfile.ZipFile, member: str, dest_path: Path, validate_pe: bool = False) -> None:
+    tmp_path = dest_path.parent / f".tmp_{dest_path.name}_{os.getpid()}"
+    try:
+        with zf.open(member, "r") as src_f, open(tmp_path, "wb") as out_f:
+            shutil.copyfileobj(src_f, out_f, length=1024 * 512)
+        if validate_pe and not is_valid_windows_pe(tmp_path):
+            raise RuntimeError(f"Extracted {dest_path.name} is invalid or truncated")
+        os.replace(tmp_path, dest_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def fetch_windows_tools(tools_dir: Path, tmp_dir: Path) -> None:
     """Fetch standalone Windows x86_64 binaries for FFmpeg, FFprobe, and Pandoc."""
     tools_dir.mkdir(parents=True, exist_ok=True)
@@ -292,7 +317,7 @@ def fetch_windows_tools(tools_dir: Path, tmp_dir: Path) -> None:
     ffprobe_bin = tools_dir / "ffprobe.exe"
     pandoc_bin = tools_dir / "pandoc.exe"
 
-    if not (ffmpeg_bin.exists() and ffprobe_bin.exists()):
+    if not (is_valid_windows_pe(ffmpeg_bin) and is_valid_windows_pe(ffprobe_bin)):
         zip_path = tmp_dir / "ffmpeg-win.zip"
         url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip"
         download_file(url, zip_path, target_platform="windows")
@@ -301,12 +326,12 @@ def fetch_windows_tools(tools_dir: Path, tmp_dir: Path) -> None:
             for item in zf.namelist():
                 base = os.path.basename(item)
                 if base in ("ffmpeg.exe", "ffprobe.exe"):
-                    (tools_dir / base).write_bytes(zf.read(item))
+                    _stream_zip_member(zf, item, tools_dir / base, validate_pe=True)
                     log(f"Extracted {base} -> {tools_dir / base}")
                 elif "LICENSE" in base:
-                    (lic_dir / "FFmpeg-LICENSE.txt").write_bytes(zf.read(item))
+                    _stream_zip_member(zf, item, lic_dir / "FFmpeg-LICENSE.txt", validate_pe=False)
 
-    if not pandoc_bin.exists():
+    if not is_valid_windows_pe(pandoc_bin):
         zip_path = tmp_dir / "pandoc-win.zip"
         win_pandoc_urls = []
         try:
@@ -329,25 +354,27 @@ def fetch_windows_tools(tools_dir: Path, tmp_dir: Path) -> None:
 
         for url in win_pandoc_urls:
             try:
+                if zip_path.exists():
+                    zip_path.unlink(missing_ok=True)
                 download_file(url, zip_path, target_platform="windows")
                 log("Extracting Windows Pandoc...")
                 with zipfile.ZipFile(zip_path, "r") as zf:
                     for item in zf.namelist():
                         base = os.path.basename(item)
                         if base == "pandoc.exe":
-                            pandoc_bin.write_bytes(zf.read(item))
+                            _stream_zip_member(zf, item, pandoc_bin, validate_pe=True)
                             log(f"Extracted pandoc.exe -> {pandoc_bin}")
                         elif "COPYING" in base or "LICENSE" in base:
-                            (lic_dir / "Pandoc-COPYING.txt").write_bytes(zf.read(item))
-                if pandoc_bin.exists() and pandoc_bin.stat().st_size > 0:
+                            _stream_zip_member(zf, item, lic_dir / "Pandoc-COPYING.txt", validate_pe=False)
+                if is_valid_windows_pe(pandoc_bin):
                     break
             except Exception as e:
                 log(f"Failed to fetch Windows Pandoc from {url}: {e}")
 
     for name in ("ffmpeg.exe", "ffprobe.exe", "pandoc.exe"):
         p = tools_dir / name
-        if not p.exists() or p.stat().st_size == 0:
-            raise RuntimeError(f"Tool {name} is missing or empty in {tools_dir}")
+        if not is_valid_windows_pe(p):
+            raise RuntimeError(f"Tool {name} is missing, truncated, or not a valid Windows PE binary in {tools_dir}")
         log(f"Verified Windows tool: {p} ({p.stat().st_size // (1024*1024)} MB)")
 
 

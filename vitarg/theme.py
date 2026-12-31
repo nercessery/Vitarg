@@ -5,9 +5,7 @@ from . import glass
 from PySide6.QtWidgets import QDialog, QVBoxLayout, QLabel, QPushButton, QHBoxLayout, QWidget
 
 PURPLE = QColor("#7C3AED")          # royal deep purple accent
-PURPLE_DARK = QColor("#5B21B6")
 ORANGE = PURPLE
-ORANGE_DARK = PURPLE_DARK
 OPACITY = 0.75          # live value: updated instantly by apply_appearance()
 TINT = QColor("#12111A")        # soft obsidian black glass tint
 HIGHLIGHT = QColor("#7C3AED")   # hovered wheel petal (deep purple)
@@ -53,9 +51,14 @@ def alpha(full: int = 255) -> int:
     return max(0, min(255, int(full * OPACITY)))
 
 
-FONT_FAMILY = "Segoe UI Variable Display, Segoe UI, Arial"
+_STYLE_CACHE: dict[tuple[int, int], str] = {}
+
 
 def style() -> str:
+    key = (TEXT.rgba(), TINT.rgba())
+    cached = _STYLE_CACHE.get(key)
+    if cached is not None:
+        return cached
     t = TEXT.name()
     r, g, bl = TEXT.red(), TEXT.green(), TEXT.blue()
     dark = is_dark()
@@ -74,10 +77,11 @@ def style() -> str:
     btn_bg = "rgba(255,255,255,26)" if dark else w(80)
     btn_border = "rgba(255,255,255,45)" if dark else w(120)
     btn_hover = "rgba(255,255,255,46)" if dark else w(170)
-    return f"""
+    css = f"""
 QLabel {{ color: {t}; font-family: 'Segoe UI Variable Display','Segoe UI','Inter','Ubuntu','Cantarell','Noto Sans',sans-serif; font-size: 14px; }}
 QLabel#title {{ font-size: 19px; font-weight: 600; color: {t}; }}
 QLabel#hint {{ color: rgba({r},{g},{bl},170); font-size: 12px; }}
+QLabel#rename_title {{ color: {t}; font-size: 12px; font-weight: 600; }}
 QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox {{
     background: {input_bg}; border: 1px solid {input_border}; border-radius: 8px;
     padding: 5px 8px; font-size: 14px; color: {t}; min-height: 22px; }}
@@ -88,6 +92,8 @@ QPushButton:hover {{ background: {btn_hover}; }}
 QPushButton#primary {{ background: {primary_bg}; color: {primary_fg}; border: 1px solid {primary_border}; }}
 QPushButton#primary:hover {{ background: {primary_hover}; }}
 QPushButton#primary:disabled {{ background: {w(90)}; color: rgba({r},{g},{bl},110); }}
+QPushButton#template_btn {{ background: {btn_bg}; border: 1px solid {btn_border}; border-radius: 5px; padding: 2px 8px; font-size: 11px; font-weight: 600; color: {t}; }}
+QPushButton#template_btn:hover {{ background: {btn_hover}; }}
 QCheckBox, QRadioButton {{ color: {t}; font-size: 14px; spacing: 8px; }}
 QTabWidget::pane {{ border: none; }}
 QTabBar::tab {{ background: {btn_bg}; color: {t}; padding: 7px 16px; border-radius: 9px; margin-right: 6px; font-weight: 600; }}
@@ -98,9 +104,10 @@ QTextEdit {{ background: {input_bg}; border: 1px solid {input_border}; border-ra
 QSlider::groove:horizontal {{ height: 6px; background: {w(110)}; border-radius: 3px; }}
 QSlider::handle:horizontal {{ background: {slider_knob}; width: 18px; margin: -6px 0; border-radius: 9px; border: 1px solid rgba(0,0,0,50); }}
 """
-
-
-STYLE = style()         # kept for any importer; windows use style() so they follow live changes
+    if len(_STYLE_CACHE) >= 8:
+        _STYLE_CACHE.clear()
+    _STYLE_CACHE[key] = css
+    return css
 
 
 
@@ -158,6 +165,8 @@ class Panel(QDialog):
 
         self._theme_connected = False
         self._theme_rev = _THEME_REV
+        self._applied_style_key = (TEXT.rgba(), TINT.rgba())
+        self._applied_glass_key = None
 
     def _restyle_close(self):
         self._close_btn.setStyleSheet("QPushButton{background:rgba(255,255,255,110);border-radius:17px;padding:0;font-size:15px;"
@@ -165,10 +174,16 @@ class Panel(QDialog):
 
     def _on_theme(self):
         self._theme_rev = _THEME_REV
-        self.setStyleSheet(style())
-        self._restyle_close()
+        s_key = (TEXT.rgba(), TINT.rgba())
+        if s_key != self._applied_style_key:
+            self._applied_style_key = s_key
+            self.setStyleSheet(style())
+            self._restyle_close()
         if self.isVisible():
-            glass.apply(self, "round", RADIUS)
+            g_key = (RADIUS, self.width(), self.height(), self.devicePixelRatioF())
+            if g_key != self._applied_glass_key:
+                self._applied_glass_key = g_key
+                glass.apply(self, "round", RADIUS)
         self.update()
 
     def paintEvent(self, e):
@@ -183,7 +198,10 @@ class Panel(QDialog):
         if self._theme_rev != _THEME_REV:
             self._on_theme()
         else:
-            glass.apply(self, "round", RADIUS)
+            g_key = (RADIUS, self.width(), self.height(), self.devicePixelRatioF())
+            if g_key != self._applied_glass_key:
+                self._applied_glass_key = g_key
+                glass.apply(self, "round", RADIUS)
 
     def hideEvent(self, e):
         if self._theme_connected:
@@ -197,7 +215,10 @@ class Panel(QDialog):
     def resizeEvent(self, e):
         super().resizeEvent(e)
         if self.isVisible():
-            glass.apply(self, "round", RADIUS)
+            g_key = (RADIUS, self.width(), self.height(), self.devicePixelRatioF())
+            if g_key != self._applied_glass_key:
+                self._applied_glass_key = g_key
+                glass.apply(self, "round", RADIUS)
 
     def mousePressEvent(self, e):
         if e.button() == Qt.LeftButton and e.position().y() < 62:
